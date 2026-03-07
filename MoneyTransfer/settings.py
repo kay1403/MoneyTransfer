@@ -1,35 +1,51 @@
 from pathlib import Path
-import os
+import sys
 import dj_database_url
 import urllib.parse
 import environ
 from datetime import timedelta
 
 # ------------------------
-# Base directory
+# Chemins de base avec pathlib (plus moderne)
 # ------------------------
-#BASE_DIR = Path(__file__).resolve().parent.parent
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = Path(__file__).resolve().parent.parent
 
 # ------------------------
-# Charger le .env
+# Environnement et validation
 # ------------------------
 env = environ.Env(
-    DEBUG=(bool, False)
+    DEBUG=(bool, False),
+    SECURE_SSL_REDIRECT=(bool, True),
+    SESSION_COOKIE_SECURE=(bool, True),
+    CSRF_COOKIE_SECURE=(bool, True),
 )
-environ.Env.read_env(os.path.join(BASE_DIR, '.env'))
+
+# Charger le fichier .env s'il existe
+env_file = BASE_DIR / '.env'
+if env_file.exists():
+    environ.Env.read_env(env_file)
+
+# Vérification des variables critiques
+REQUIRED_ENV_VARS = ['SECRET_KEY', 'DATABASE_URL']
+missing_vars = [var for var in REQUIRED_ENV_VARS if not env(var, default=None)]
+if missing_vars:
+    raise Exception(f"❌ Variables d'environnement manquantes: {', '.join(missing_vars)}")
 
 # ------------------------
 # Sécurité et debug
 # ------------------------
 SECRET_KEY = env('SECRET_KEY')
 DEBUG = env('DEBUG')
+
 ALLOWED_HOSTS = [
     "moneytransfer-db23.onrender.com",
     "moneytransfer.onrender.com",
     "127.0.0.1",
     "localhost"
 ]
+
+if DEBUG:
+    ALLOWED_HOSTS.extend(['*'])  # Plus permissif en dev
 
 # ------------------------
 # Applications installées
@@ -44,10 +60,10 @@ INSTALLED_APPS = [
     'rest_framework',
     'rest_framework_simplejwt',
     'corsheaders',
+    'channels',
     'core',
     'accounts',
     'transactions',
-    'channels',
 ]
 
 AUTH_USER_MODEL = 'accounts.User'
@@ -57,15 +73,22 @@ ASGI_APPLICATION = "MoneyTransfer.asgi.application"
 # Redis / Channels
 # ------------------------
 redis_url = env('REDIS_URL', default='redis://127.0.0.1:6379')
-parsed_url = urllib.parse.urlparse(redis_url)
+parsed_redis = urllib.parse.urlparse(redis_url)
+
+# Construction de l'URL Redis complète pour channels_redis
+if parsed_redis.password:
+    redis_auth = f":{parsed_redis.password}@"
+else:
+    redis_auth = ""
+
+redis_full_url = f"{parsed_redis.scheme}://{redis_auth}{parsed_redis.hostname}:{parsed_redis.port}{parsed_redis.path}"
 
 CHANNEL_LAYERS = {
     "default": {
         "BACKEND": "channels_redis.core.RedisChannelLayer",
         "CONFIG": {
-            "hosts": [(parsed_url.hostname, parsed_url.port)],
-            "password": parsed_url.password,
-            "ssl": parsed_url.scheme == "rediss",
+            "hosts": [redis_full_url],
+            "ssl": parsed_redis.scheme == "rediss",
         },
     },
 }
@@ -81,12 +104,28 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": (
         "rest_framework.permissions.IsAuthenticated",
     ),
+    "DEFAULT_RENDERER_CLASSES": (
+        "rest_framework.renderers.JSONRenderer",
+    ),
+    "DEFAULT_PARSER_CLASSES": (
+        "rest_framework.parsers.JSONParser",
+    ),
 }
+
+if DEBUG:
+    REST_FRAMEWORK["DEFAULT_RENDERER_CLASSES"] = (
+        "rest_framework.renderers.JSONRenderer",
+        "rest_framework.renderers.BrowsableAPIRenderer",  # Interface web en dev
+    )
 
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(minutes=60),
     "REFRESH_TOKEN_LIFETIME": timedelta(days=1),
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
     "AUTH_HEADER_TYPES": ("Bearer",),
+    "USER_ID_FIELD": "id",
+    "USER_ID_CLAIM": "user_id",
 }
 
 # ------------------------
@@ -104,18 +143,17 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
+# ------------------------
+# CORS Configuration
+# ------------------------
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:5173",
+    "http://localhost:3000",
     "https://moneytransfergr.netlify.app",
 ]
 
-CSRF_TRUSTED_ORIGINS = [
-    "https://moneytransfergr.netlify.app"
-]
-# Autoriser l’envoi des cookies cross-site
 CORS_ALLOW_CREDENTIALS = True
 
-# Permettre tous les headers nécessaires (optionnel mais conseillé)
 CORS_ALLOW_HEADERS = [
     'accept',
     'accept-encoding',
@@ -128,27 +166,32 @@ CORS_ALLOW_HEADERS = [
     'x-requested-with',
 ]
 
-# CORS_ALLOW_ALL_ORIGINS = False (on reste sur CORS_ALLOWED_ORIGINS)
+CSRF_TRUSTED_ORIGINS = [
+    "https://moneytransfergr.netlify.app",
+    "http://localhost:5173",
+    "http://localhost:3000",
+]
 
 # ------------------------
-# HTTPS & sécurité cookies
+# HTTPS & sécurité cookies (conditionnel)
 # ------------------------
-SECURE_SSL_REDIRECT = True
-SESSION_COOKIE_SECURE = True
-CSRF_COOKIE_SECURE = True
-SECURE_HSTS_SECONDS = 31536000
-SECURE_HSTS_INCLUDE_SUBDOMAINS = True
-SECURE_HSTS_PRELOAD = True
+SECURE_SSL_REDIRECT = env('SECURE_SSL_REDIRECT') if not DEBUG else False
+SESSION_COOKIE_SECURE = env('SESSION_COOKIE_SECURE') if not DEBUG else False
+CSRF_COOKIE_SECURE = env('CSRF_COOKIE_SECURE') if not DEBUG else False
+SECURE_HSTS_SECONDS = 31536000 if not DEBUG else 0
+SECURE_HSTS_INCLUDE_SUBDOMAINS = not DEBUG
+SECURE_HSTS_PRELOAD = not DEBUG
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')  # Important pour Render
 
+# ------------------------
+# URLs et Templates
+# ------------------------
 ROOT_URLCONF = 'MoneyTransfer.urls'
 
-# ------------------------
-# Templates
-# ------------------------
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [os.path.join(BASE_DIR, 'money-transfer-frontend', 'dist')],
+        'DIRS': [BASE_DIR / 'templates'] if (BASE_DIR / 'templates').exists() else [],
         'APP_DIRS': True,
         'OPTIONS': {
             'context_processors': [
@@ -165,12 +208,13 @@ TEMPLATES = [
 WSGI_APPLICATION = 'MoneyTransfer.wsgi.application'
 
 # ------------------------
-# Database PostgreSQL externe
+# Database PostgreSQL
 # ------------------------
 DATABASES = {
     'default': dj_database_url.parse(
         env('DATABASE_URL'),
-        conn_max_age=600
+        conn_max_age=600,
+        ssl_require=True  # Forcer SSL pour la prod
     )
 }
 
@@ -187,58 +231,90 @@ AUTH_PASSWORD_VALIDATORS = [
 # ------------------------
 # Internationalisation
 # ------------------------
-LANGUAGE_CODE = 'en-us'
-TIME_ZONE = 'UTC'
+LANGUAGE_CODE = 'fr-fr'  # Pourquoi pas français si l'application est en français ?
+TIME_ZONE = 'Europe/Paris'
 USE_I18N = True
 USE_TZ = True
 
 # ------------------------
-# Static & Media
+# Static & Media files
 # ------------------------
 STATIC_URL = '/static/'
-STATICFILES_DIRS = [
-    os.path.join(BASE_DIR, 'money-transfer-frontend', 'dist'),
-]
+STATICFILES_DIRS = []
+
+# Ajout du dossier frontend seulement s'il existe
+frontend_dist = BASE_DIR / 'money-transfer-frontend' / 'dist'
+if frontend_dist.exists():
+    STATICFILES_DIRS.append(frontend_dist)
+
 STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
-STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
+STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 MEDIA_URL = '/media/'
-MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
-
-DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+MEDIA_ROOT = BASE_DIR / 'media'
 
 # ------------------------
-# Logging production
+# Configuration des logs robuste
 # ------------------------
-LOG_DIR = os.path.join(BASE_DIR, 'logs')
-if not os.path.exists(LOG_DIR):
-    try:
-        os.makedirs(LOG_DIR)
-    except PermissionError:
-        # Sur Render ou autre plateforme read-only, utiliser /tmp
-        LOG_DIR = '/tmp'
-
-LOG_FILE = os.path.join(LOG_DIR, 'django.log')
+# Essayer de créer un dossier logs, sinon utiliser /tmp
+LOG_DIR = BASE_DIR / 'logs'
+try:
+    LOG_DIR.mkdir(exist_ok=True)
+    LOG_FILE = LOG_DIR / 'django.log'
+except (PermissionError, OSError):
+    # Fallback vers /tmp en lecture seule (comme sur Render)
+    LOG_DIR = Path('/tmp')
+    LOG_FILE = LOG_DIR / 'django.log'
 
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
+    'formatters': {
+        'verbose': {
+            'format': '{levelname} {asctime} {module} {process:d} {thread:d} {message}',
+            'style': '{',
+        },
+        'simple': {
+            'format': '{levelname} {asctime} {message}',
+            'style': '{',
+        },
+    },
     'handlers': {
         'file': {
             'level': 'INFO',
             'class': 'logging.FileHandler',
-            'filename': LOG_FILE,
+            'filename': str(LOG_FILE),
+            'formatter': 'verbose',
         },
         'console': {
             'level': 'INFO',
             'class': 'logging.StreamHandler',
+            'stream': sys.stdout,  # stdout au lieu de stderr
+            'formatter': 'simple',
         },
     },
     'loggers': {
         'django': {
-            'handlers': ['file', 'console'],  # log à la fois dans le fichier et la console
-            'level': 'INFO',
+            'handlers': ['file', 'console'],
+            'level': 'DEBUG' if DEBUG else 'INFO',
             'propagate': True,
+        },
+        'django.request': {
+            'handlers': ['console'],
+            'level': 'ERROR',
+            'propagate': False,
         },
     },
 }
+
+DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+# ------------------------
+# Informations de debug
+# ------------------------
+if DEBUG:
+    print(f"✅ Mode DEBUG activé")
+    print(f"📁 BASE_DIR: {BASE_DIR}")
+    print(f"🗄️  Database: {DATABASES['default']['NAME']}")
+    print(f"🔴 Redis: {redis_url}")
+    print(f"📝 Logs: {LOG_FILE}")
