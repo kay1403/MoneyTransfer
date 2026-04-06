@@ -6,14 +6,13 @@ from django.conf.urls.static import static
 
 urlpatterns = [
     path('admin/', admin.site.urls),
-    path('api/core/', include('core.urls')),
     path('api/accounts/', include('accounts.urls')),
     path('api/transactions/', include('transactions.urls')),
+    path('api/payments/', include('payments.urls')),
     path('api/auth/', include('accounts.urls')),
-    path('api/', RedirectView.as_view(url='/api/core/', permanent=False)),
+    path('api/', RedirectView.as_view(url='/api/accounts/', permanent=False)),
     path('', TemplateView.as_view(template_name='index.html')),
 ]
 
-# ✅ Servir les fichiers uploadés en développement / production
 if settings.DEBUG:
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

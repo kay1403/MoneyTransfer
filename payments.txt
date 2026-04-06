@@ -1,0 +1,213 @@
+
+FILE: payments/models.py
+
+---
+
+FILE: payments/apps.py
+
+---
+
+FILE: payments/admin.py
+
+---
+
+FILE: payments/tests.py
+
+---
+
+FILE: payments/urls.py
+from django.urls import path
+from . import views
+
+urlpatterns = [
+    path('callback/momo/', views.momo_callback, name='momo_callback'),
+    path('status/<uuid:reference_id>/', views.check_payment_status, name='check_status'),
+]
+
+---
+
+FILE: payments/services/momo_auth.py
+import requests
+import base64
+from django.conf import settings
+from django.core.cache import cache
+import logging
+
+logger = logging.getLogger(__name__)
+
+def get_access_token():
+    """Génère token OAuth2 selon documentation MTN MoMo"""
+    cache_key = 'momo_access_token'
+    token = cache.get(cache_key)
+    if token:
+        return token
+    
+    url = f"{settings.MOMO_BASE_URL}/token"
+    credentials = f"{settings.MOMO_API_USER}:{settings.MOMO_API_KEY}"
+    encoded = base64.b64encode(credentials.encode()).decode()
+    
+    headers = {
+        'Authorization': f'Basic {encoded}',
+        'Ocp-Apim-Subscription-Key': settings.MOMO_SUBSCRIPTION_KEY
+    }
+    
+    try:
+        response = requests.post(url, headers=headers, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        
+        token = data['access_token']
+        expires_in = data.get('expires_in', 3600)
+        
+        # Cache avec 1 minute de marge
+        cache.set(cache_key, token, timeout=expires_in - 60)
+        
+        logger.info("Token MoMo généré avec succès")
+        return token
+        
+    except requests.RequestException as e:
+        logger.error(f"Erreur génération token MoMo: {e}")
+        raise Exception(f"Impossible d'obtenir token MoMo: {e}")
+
+---
+
+FILE: payments/services/momo_transfer.py
+import uuid
+import requests
+import logging
+from django.conf import settings
+from .momo_auth import get_access_token
+
+logger = logging.getLogger(__name__)
+
+def send_transfer(transaction):
+    """POST /disbursement/v1_0/transfer selon documentation MTN"""
+    try:
+        token = get_access_token()
+        reference_id = str(uuid.uuid4())
+        
+        url = f"{settings.MOMO_BASE_URL}/disbursement/v1_0/transfer"
+        
+        headers = {
+            'Authorization': f'Bearer {token}',
+            'X-Reference-Id': reference_id,
+            'X-Target-Environment': settings.MOMO_TARGET_ENVIRONMENT,
+            'Ocp-Apim-Subscription-Key': settings.MOMO_SUBSCRIPTION_KEY,
+            'Content-Type': 'application/json'
+        }
+        
+        # Nettoyer le numéro de téléphone (enlever + ou espaces)
+        phone_number = transaction.receiver.phone_number
+        if phone_number.startswith('+'):
+            phone_number = phone_number[1:]
+        phone_number = ''.join(filter(str.isdigit, phone_number))
+        
+        body = {
+            "amount": str(transaction.amount_receiver),
+            "currency": transaction.currency_receiver,
+            "externalId": str(transaction.id),
+            "payee": {
+                "partyIdType": "MSISDN",
+                "partyId": phone_number
+            },
+            "payerMessage": f"Transfert MoneyTransfer #{transaction.id}",
+            "payeeNote": "Vous avez reçu un transfert d'argent",
+            "transferType": "CUSTOM_PAYMENT"
+        }
+        
+        logger.info(f"Envoi transfer MoMo: {body}")
+        
+        response = requests.post(url, headers=headers, json=body, timeout=30)
+        
+        if response.status_code == 202:
+            logger.info(f"Transfer MoMo accepté, reference_id: {reference_id}")
+            return {'status': 'PENDING', 'reference_id': reference_id}
+        else:
+            logger.error(f"Erreur MoMo: {response.status_code} - {response.text}")
+            return {'status': 'FAILED', 'error': response.text}
+            
+    except Exception as e:
+        logger.exception(f"Exception lors du transfer MoMo: {e}")
+        return {'status': 'FAILED', 'error': str(e)}
+
+---
+
+FILE: payments/services/momo_status.py
+import requests
+import logging
+from django.conf import settings
+from .momo_auth import get_access_token
+
+logger = logging.getLogger(__name__)
+
+def check_transfer_status(reference_id):
+    """GET /disbursement/v1_0/transfer/{referenceId}"""
+    try:
+        token = get_access_token()
+        
+        url = f"{settings.MOMO_BASE_URL}/disbursement/v1_0/transfer/{reference_id}"
+        
+        headers = {
+            'Authorization': f'Bearer {token}',
+            'X-Target-Environment': settings.MOMO_TARGET_ENVIRONMENT,
+            'Ocp-Apim-Subscription-Key': settings.MOMO_SUBSCRIPTION_KEY
+        }
+        
+        response = requests.get(url, headers=headers, timeout=30)
+        
+        if response.status_code == 200:
+            data = response.json()
+            status = data.get('status')
+            logger.info(f"Statut transfer {reference_id}: {status}")
+            return status
+        elif response.status_code == 404:
+            logger.warning(f"Transfer {reference_id} non trouvé")
+            return 'PENDING'
+        else:
+            logger.error(f"Erreur statut: {response.status_code}")
+            return 'PENDING'
+            
+    except Exception as e:
+        logger.exception(f"Exception vérification statut: {e}")
+        return 'PENDING'
+
+---
+
+FILE: payments/views.py
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework import status
+import logging
+from transactions.models import Transaction
+from payments.services.momo_status import check_transfer_status
+
+logger = logging.getLogger(__name__)
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def momo_callback(request):
+    """Webhook callback de MTN MoMo"""
+    logger.info(f"Callback MoMo reçu: {request.data}")
+    
+    # Traiter le callback selon documentation MTN
+    # TODO: Implémenter la logique de callback
+    
+    return Response({"status": "received"}, status=status.HTTP_200_OK)
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def check_payment_status(request, reference_id):
+    """Vérifier statut paiement MoMo"""
+    status_result = check_transfer_status(reference_id)
+    
+    # Trouver la transaction associée
+    transaction = Transaction.objects.filter(momo_reference_id=reference_id).first()
+    
+    return Response({
+        'reference_id': str(reference_id),
+        'status': status_result,
+        'transaction_id': transaction.id if transaction else None
+    })
+
+---

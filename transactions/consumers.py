@@ -12,11 +12,12 @@ class NotificationConsumer(AsyncWebsocketConsumer):
             await self.accept()
 
     async def disconnect(self, close_code):
-        await self.channel_layer.group_discard(self.group_name, self.channel_name)
+        if hasattr(self, 'group_name'):
+            await self.channel_layer.group_discard(self.group_name, self.channel_name)
 
-    # Recevoir notification du backend
     async def send_notification(self, event):
-        message = event['message']
+        """Reçoit une notification du backend"""
         await self.send(text_data=json.dumps({
-            'message': message
+            'type': 'notification',
+            'message': event['message']
         }))

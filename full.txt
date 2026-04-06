@@ -1,0 +1,2997 @@
+FILE: ./payments/models.py
+-e 
+---
+
+FILE: ./payments/apps.py
+-e 
+---
+
+FILE: ./payments/admin.py
+-e 
+---
+
+FILE: ./payments/tests.py
+-e 
+---
+
+FILE: ./payments/urls.py
+from django.urls import path
+from . import views
+
+urlpatterns = [
+    path('callback/momo/', views.momo_callback, name='momo_callback'),
+    path('status/<uuid:reference_id>/', views.check_payment_status, name='check_status'),
+]
+-e 
+---
+
+FILE: ./payments/services/momo_auth.py
+import requests
+import base64
+from django.conf import settings
+from django.core.cache import cache
+import logging
+
+logger = logging.getLogger(__name__)
+
+def get_access_token():
+    """Génère token OAuth2 selon documentation MTN MoMo"""
+    cache_key = 'momo_access_token'
+    token = cache.get(cache_key)
+    if token:
+        return token
+    
+    url = f"{settings.MOMO_BASE_URL}/token"
+    credentials = f"{settings.MOMO_API_USER}:{settings.MOMO_API_KEY}"
+    encoded = base64.b64encode(credentials.encode()).decode()
+    
+    headers = {
+        'Authorization': f'Basic {encoded}',
+        'Ocp-Apim-Subscription-Key': settings.MOMO_SUBSCRIPTION_KEY
+    }
+    
+    try:
+        response = requests.post(url, headers=headers, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        
+        token = data['access_token']
+        expires_in = data.get('expires_in', 3600)
+        
+        # Cache avec 1 minute de marge
+        cache.set(cache_key, token, timeout=expires_in - 60)
+        
+        logger.info("Token MoMo généré avec succès")
+        return token
+        
+    except requests.RequestException as e:
+        logger.error(f"Erreur génération token MoMo: {e}")
+        raise Exception(f"Impossible d'obtenir token MoMo: {e}")
+-e 
+---
+
+FILE: ./payments/services/momo_transfer.py
+import uuid
+import requests
+import logging
+from django.conf import settings
+from .momo_auth import get_access_token
+
+logger = logging.getLogger(__name__)
+
+def send_transfer(transaction):
+    """POST /disbursement/v1_0/transfer selon documentation MTN"""
+    try:
+        token = get_access_token()
+        reference_id = str(uuid.uuid4())
+        
+        url = f"{settings.MOMO_BASE_URL}/disbursement/v1_0/transfer"
+        
+        headers = {
+            'Authorization': f'Bearer {token}',
+            'X-Reference-Id': reference_id,
+            'X-Target-Environment': settings.MOMO_TARGET_ENVIRONMENT,
+            'Ocp-Apim-Subscription-Key': settings.MOMO_SUBSCRIPTION_KEY,
+            'Content-Type': 'application/json'
+        }
+        
+        # Nettoyer le numéro de téléphone (enlever + ou espaces)
+        phone_number = transaction.receiver.phone_number
+        if phone_number.startswith('+'):
+            phone_number = phone_number[1:]
+        phone_number = ''.join(filter(str.isdigit, phone_number))
+        
+        body = {
+            "amount": str(transaction.amount_receiver),
+            "currency": transaction.currency_receiver,
+            "externalId": str(transaction.id),
+            "payee": {
+                "partyIdType": "MSISDN",
+                "partyId": phone_number
+            },
+            "payerMessage": f"Transfert MoneyTransfer #{transaction.id}",
+            "payeeNote": "Vous avez reçu un transfert d'argent",
+            "transferType": "CUSTOM_PAYMENT"
+        }
+        
+        logger.info(f"Envoi transfer MoMo: {body}")
+        
+        response = requests.post(url, headers=headers, json=body, timeout=30)
+        
+        if response.status_code == 202:
+            logger.info(f"Transfer MoMo accepté, reference_id: {reference_id}")
+            return {'status': 'PENDING', 'reference_id': reference_id}
+        else:
+            logger.error(f"Erreur MoMo: {response.status_code} - {response.text}")
+            return {'status': 'FAILED', 'error': response.text}
+            
+    except Exception as e:
+        logger.exception(f"Exception lors du transfer MoMo: {e}")
+        return {'status': 'FAILED', 'error': str(e)}
+-e 
+---
+
+FILE: ./payments/services/momo_status.py
+import requests
+import logging
+from django.conf import settings
+from .momo_auth import get_access_token
+
+logger = logging.getLogger(__name__)
+
+def check_transfer_status(reference_id):
+    """GET /disbursement/v1_0/transfer/{referenceId}"""
+    try:
+        token = get_access_token()
+        
+        url = f"{settings.MOMO_BASE_URL}/disbursement/v1_0/transfer/{reference_id}"
+        
+        headers = {
+            'Authorization': f'Bearer {token}',
+            'X-Target-Environment': settings.MOMO_TARGET_ENVIRONMENT,
+            'Ocp-Apim-Subscription-Key': settings.MOMO_SUBSCRIPTION_KEY
+        }
+        
+        response = requests.get(url, headers=headers, timeout=30)
+        
+        if response.status_code == 200:
+            data = response.json()
+            status = data.get('status')
+            logger.info(f"Statut transfer {reference_id}: {status}")
+            return status
+        elif response.status_code == 404:
+            logger.warning(f"Transfer {reference_id} non trouvé")
+            return 'PENDING'
+        else:
+            logger.error(f"Erreur statut: {response.status_code}")
+            return 'PENDING'
+            
+    except Exception as e:
+        logger.exception(f"Exception vérification statut: {e}")
+        return 'PENDING'
+-e 
+---
+
+FILE: ./payments/views.py
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework import status
+import logging
+from transactions.models import Transaction
+from payments.services.momo_status import check_transfer_status
+
+logger = logging.getLogger(__name__)
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def momo_callback(request):
+    """Webhook callback de MTN MoMo"""
+    logger.info(f"Callback MoMo reçu: {request.data}")
+    
+    # Traiter le callback selon documentation MTN
+    # TODO: Implémenter la logique de callback
+    
+    return Response({"status": "received"}, status=status.HTTP_200_OK)
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def check_payment_status(request, reference_id):
+    """Vérifier statut paiement MoMo"""
+    status_result = check_transfer_status(reference_id)
+    
+    # Trouver la transaction associée
+    transaction = Transaction.objects.filter(momo_reference_id=reference_id).first()
+    
+    return Response({
+        'reference_id': str(reference_id),
+        'status': status_result,
+        'transaction_id': transaction.id if transaction else None
+    })
+-e 
+---
+
+FILE: ./launch_moneytransfer.sh
+SESSION="moneytransfer"
+DJANGO_PATH="/Users/mba-koumba/Documents/MoneyTransfer"
+FRONTEND_PATH="$DJANGO_PATH/money-transfer-frontend"
+
+tmux has-session -t $SESSION 2>/dev/null
+
+if [ $? != 0 ]; then
+    tmux new-session -d -s $SESSION
+    tmux send-keys -t $SESSION "cd $DJANGO_PATH && source venv/bin/activate && gunicorn MoneyTransfer.wsgi:application --bind 127.0.0.1:8000" C-m
+    tmux split-window -h -t $SESSION
+    tmux send-keys -t $SESSION "cd $DJANGO_PATH && source venv/bin/activate && daphne -b 0.0.0.0 -p 8001 MoneyTransfer.asgi:application" C-m
+    tmux split-window -v -t $SESSION:0.0
+    tmux send-keys -t $SESSION "cd $FRONTEND_PATH && npm install && npm run dev" C-m
+    tmux select-layout -t $SESSION tiled
+fi
+
+tmux attach -t $SESSION
+-e 
+---
+
+FILE: ./requirements.txt
+asgiref==3.9.1
+attrs==25.3.0
+autobahn==24.4.2
+Automat==25.4.16
+certifi==2025.8.3
+cffi==1.17.1
+channels==4.3.0
+channels_redis==4.3.0
+charset-normalizer==3.4.3
+constantly==23.10.4
+cryptography==45.0.6
+daphne==4.2.1
+dj-database-url==3.0.1
+Django==5.2.5
+django-cors-headers==4.7.0
+django-environ==0.12.0
+djangorestframework==3.16.1
+djangorestframework_simplejwt==5.5.1
+gunicorn==23.0.0
+hyperlink==21.0.0
+idna==3.10
+incremental==24.7.2
+msgpack==1.1.1
+packaging==25.0
+pillow==11.3.0
+psycopg2-binary==2.9.10
+pyasn1==0.6.1
+pyasn1_modules==0.4.2
+pycparser==2.22
+PyJWT==2.10.1
+pyOpenSSL==25.1.0
+pytesseract==0.3.13
+python-decouple==3.8
+redis==6.4.0
+reportlab==4.4.3
+requests==2.32.5
+service-identity==24.2.0
+setuptools==80.9.0
+sqlparse==0.5.3
+Twisted==25.5.0
+txaio==25.6.1
+typing_extensions==4.15.0
+urllib3==2.5.0
+whitenoise==6.9.0
+zope.interface==7.2
+
+# Celery pour tâches asynchrones
+celery==5.4.0
+redis==5.0.1
+django-ratelimit==4.1.0
+-e 
+---
+
+FILE: ./config.txt
+
+FILE: MoneyTransfer/asgi.py
+import os
+from channels.routing import ProtocolTypeRouter, URLRouter
+from django.core.asgi import get_asgi_application
+from channels.auth import AuthMiddlewareStack
+import transactions.routing
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'MoneyTransfer.settings')
+
+application = ProtocolTypeRouter({
+    "http": get_asgi_application(),
+    "websocket": AuthMiddlewareStack(
+        URLRouter(
+            transactions.routing.websocket_urlpatterns
+        )
+    ),
+})
+
+---
+
+FILE: MoneyTransfer/celery.py
+import os
+from celery import Celery
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'MoneyTransfer.settings')
+
+app = Celery('MoneyTransfer')
+app.config_from_object('django.conf:settings', namespace='CELERY')
+app.autodiscover_tasks()
+
+@app.task(bind=True)
+def debug_task(self):
+    print(f'Request: {self.request!r}')
+
+---
+
+FILE: MoneyTransfer/settings.py
+from pathlib import Path
+import sys
+import environ
+from datetime import timedelta
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+env = environ.Env(
+    DEBUG=(bool, False),
+)
+
+env_file = BASE_DIR / '.env'
+if env_file.exists():
+    environ.Env.read_env(env_file)
+
+SECRET_KEY = env('SECRET_KEY', default='django-insecure-key-for-dev-only-change-in-production')
+DEBUG = env('DEBUG', default=True)
+
+ALLOWED_HOSTS = ['*'] if DEBUG else ['moneytransfer-db23.onrender.com', 'moneytransfer.onrender.com']
+
+INSTALLED_APPS = [
+    'django.contrib.admin',
+    'django.contrib.auth',
+    'django.contrib.contenttypes',
+    'django.contrib.sessions',
+    'django.contrib.messages',
+    'django.contrib.staticfiles',
+    'rest_framework',
+    'rest_framework_simplejwt',
+    'corsheaders',
+    'channels',
+    'accounts',
+    'transactions',
+    'payments',
+]
+
+AUTH_USER_MODEL = 'accounts.User'
+ASGI_APPLICATION = "MoneyTransfer.asgi.application"
+
+# Celery Configuration
+CELERY_BROKER_URL = env('REDIS_URL', default='redis://localhost:6379')
+CELERY_RESULT_BACKEND = env('REDIS_URL', default='redis://localhost:6379')
+CELERY_ACCEPT_CONTENT = ['application/json']
+CELERY_TASK_SERIALIZER = 'json'
+CELERY_RESULT_SERIALIZER = 'json'
+CELERY_TIMEZONE = 'Europe/Paris'
+
+# Redis / Channels
+redis_url = env('REDIS_URL', default='redis://127.0.0.1:6379')
+CHANNEL_LAYERS = {
+    "default": {
+        "BACKEND": "channels_redis.core.RedisChannelLayer",
+        "CONFIG": {
+            "hosts": [redis_url],
+        },
+    },
+}
+
+# MoMo Configuration (à mettre dans .env)
+MOMO_BASE_URL = env('MOMO_BASE_URL', default='https://sandbox.momodeveloper.mtn.com')
+MOMO_SUBSCRIPTION_KEY = env('MOMO_SUBSCRIPTION_KEY', default='')
+MOMO_API_USER = env('MOMO_API_USER', default='')
+MOMO_API_KEY = env('MOMO_API_KEY', default='')
+MOMO_TARGET_ENVIRONMENT = env('MOMO_TARGET_ENVIRONMENT', default='sandbox')
+
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": (
+        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "rest_framework.authentication.SessionAuthentication",
+    ),
+    "DEFAULT_PERMISSION_CLASSES": (
+        "rest_framework.permissions.IsAuthenticated",
+    ),
+}
+
+SIMPLE_JWT = {
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=60),
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=1),
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
+    "AUTH_HEADER_TYPES": ("Bearer",),
+}
+
+MIDDLEWARE = [
+    'corsheaders.middleware.CorsMiddleware',
+    'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
+    'django.contrib.sessions.middleware.SessionMiddleware',
+    'django.middleware.common.CommonMiddleware',
+    'django.middleware.csrf.CsrfViewMiddleware',
+    'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'django.contrib.messages.middleware.MessageMiddleware',
+    'django.middleware.clickjacking.XFrameOptionsMiddleware',
+]
+
+CORS_ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:8000",
+]
+
+CORS_ALLOW_CREDENTIALS = True
+
+CSRF_TRUSTED_ORIGINS = [
+    "http://localhost:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:8000",
+]
+
+ROOT_URLCONF = 'MoneyTransfer.urls'
+
+TEMPLATES = [
+    {
+        'BACKEND': 'django.template.backends.django.DjangoTemplates',
+        'DIRS': [BASE_DIR / 'templates'],
+        'APP_DIRS': True,
+        'OPTIONS': {
+            'context_processors': [
+                'django.template.context_processors.debug',
+                'django.template.context_processors.request',
+                'django.contrib.auth.context_processors.auth',
+                'django.template.context_processors.static',
+                'django.contrib.messages.context_processors.messages',
+            ],
+        },
+    },
+]
+
+WSGI_APPLICATION = 'MoneyTransfer.wsgi.application'
+
+# ✅ BASE DE DONNÉES SQLITE (pour développement)
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': BASE_DIR / 'db.sqlite3',
+    }
+}
+
+AUTH_PASSWORD_VALIDATORS = [
+    {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
+]
+
+LANGUAGE_CODE = 'fr-fr'
+TIME_ZONE = 'Europe/Paris'
+USE_I18N = True
+USE_TZ = True
+
+STATIC_URL = '/static/'
+STATICFILES_DIRS = []
+frontend_dist = BASE_DIR / 'money-transfer-frontend' / 'dist'
+if frontend_dist.exists():
+    STATICFILES_DIRS.append(frontend_dist)
+
+STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+
+MEDIA_URL = '/media/'
+MEDIA_ROOT = BASE_DIR / 'media'
+
+DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+if DEBUG:
+    print(f"✅ Mode DEBUG activé - SQLite")
+    print(f"📁 BASE_DIR: {BASE_DIR}")
+    print(f"🗄️  Base de données: SQLite ({BASE_DIR / 'db.sqlite3'})")
+
+---
+
+FILE: MoneyTransfer/Procfile
+# Servir l'API HTTP
+web: gunicorn MoneyTransfer.wsgi:application --bind 0.0.0.0:$PORT
+
+# Servir WebSocket (Channels)
+worker: daphne -b 0.0.0.0 -p 8001 MoneyTransfer.asgi:application
+
+---
+
+FILE: MoneyTransfer/urls.py
+from django.contrib import admin
+from django.urls import path, include
+from django.views.generic import TemplateView, RedirectView
+from django.conf import settings
+from django.conf.urls.static import static
+
+urlpatterns = [
+    path('admin/', admin.site.urls),
+    path('api/accounts/', include('accounts.urls')),
+    path('api/transactions/', include('transactions.urls')),
+    path('api/payments/', include('payments.urls')),
+    path('api/auth/', include('accounts.urls')),
+    path('api/', RedirectView.as_view(url='/api/accounts/', permanent=False)),
+    path('', TemplateView.as_view(template_name='index.html')),
+]
+
+if settings.DEBUG:
+    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+
+---
+
+FILE: MoneyTransfer/wsgi.py
+"""
+WSGI config for MoneyTransfer project.
+
+It exposes the WSGI callable as a module-level variable named ``application``.
+
+For more information on this file, see
+https://docs.djangoproject.com/en/5.2/howto/deployment/wsgi/
+"""
+
+import os
+
+from django.core.wsgi import get_wsgi_application
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'MoneyTransfer.settings')
+
+application = get_wsgi_application()
+
+---
+-e 
+---
+
+FILE: ./transactions.txt
+
+FILE: transactions/tasks.py
+from celery import shared_task
+from django.core.cache import cache
+from decimal import Decimal
+import logging
+import requests
+
+from .models import Transaction, Notification
+from payments.services.momo_auth import get_access_token
+from payments.services.momo_transfer import send_transfer
+from payments.services.momo_status import check_transfer_status
+
+logger = logging.getLogger(__name__)
+
+def get_exchange_rate(from_currency, to_currency):
+    """Récupère le taux de change via API externe"""
+    try:
+        # Utiliser exchangerate.host (gratuit)
+        url = f"https://api.exchangerate.host/convert?from={from_currency}&to={to_currency}&amount=1"
+        response = requests.get(url, timeout=10)
+        data = response.json()
+        if data.get('success'):
+            return Decimal(str(data['result']))
+    except Exception as e:
+        logger.error(f"Erreur taux de change: {e}")
+    
+    # Fallback rates
+    fallback_rates = {
+        ('XAF', 'RWF'): Decimal('1.50'),
+        ('RWF', 'XAF'): Decimal('0.66'),
+        ('USD', 'RWF'): Decimal('1100'),
+        ('EUR', 'RWF'): Decimal('1200'),
+    }
+    return fallback_rates.get((from_currency, to_currency), Decimal('1'))
+
+
+@shared_task(bind=True, max_retries=3)
+def process_momo_payment(self, transaction_id):
+    """Tâche principale pour envoyer le paiement MoMo"""
+    try:
+        transaction = Transaction.objects.get(id=transaction_id)
+        logger.info(f"Processing payment for transaction {transaction_id}")
+        
+        # 1. Vérifier si déjà payé
+        if transaction.status == 'PAID':
+            logger.info(f"Transaction {transaction_id} déjà payée")
+            return {'status': 'ALREADY_PAID'}
+        
+        # 2. Calculer conversion si nécessaire
+        if not transaction.amount_receiver or not transaction.conversion_rate:
+            rate = get_exchange_rate(transaction.currency_sender, transaction.currency_receiver)
+            transaction.conversion_rate = rate
+            transaction.amount_receiver = transaction.amount_sender * rate
+            transaction.save()
+            logger.info(f"Taux appliqué: {rate}, montant receiver: {transaction.amount_receiver}")
+        
+        # 3. Envoyer à MoMo
+        result = send_transfer(transaction)
+        
+        if result.get('status') == 'PENDING':
+            transaction.momo_reference_id = result['reference_id']
+            transaction.momo_status = 'PENDING'
+            transaction.save()
+            
+            # 4. Vérification différée
+            check_momo_status.apply_async(
+                args=[transaction_id, str(result['reference_id'])],
+                countdown=10
+            )
+            return {'status': 'PENDING', 'reference_id': str(result['reference_id'])}
+        else:
+            transaction.momo_status = 'FAILED'
+            transaction.save()
+            logger.error(f"MoMo transfer failed: {result}")
+            
+            if self.request.retries < self.max_retries:
+                raise self.retry(countdown=120)
+            return {'status': 'FAILED', 'error': result.get('error')}
+            
+    except Transaction.DoesNotExist:
+        logger.error(f"Transaction {transaction_id} n'existe pas")
+        return {'status': 'ERROR', 'error': 'Transaction not found'}
+    except Exception as e:
+        logger.exception(f"Erreur inattendue: {e}")
+        if self.request.retries < self.max_retries:
+            raise self.retry(countdown=120)
+        return {'status': 'ERROR', 'error': str(e)}
+
+
+@shared_task
+def check_momo_status(transaction_id, reference_id):
+    """Vérifie le statut du paiement MoMo"""
+    try:
+        transaction = Transaction.objects.get(id=transaction_id)
+        status = check_transfer_status(reference_id)
+        
+        if status == 'SUCCESSFUL':
+            transaction.momo_status = 'SUCCESSFUL'
+            transaction.status = 'PAID'
+            transaction.save()
+            logger.info(f"Transaction {transaction_id} payée avec succès!")
+            
+            # Créer notification
+            Notification.objects.create(
+                user=transaction.receiver,
+                transaction=transaction,
+                message=f"✅ Vous avez reçu {transaction.amount_receiver} {transaction.currency_receiver} de {transaction.sender.username}"
+            )
+            Notification.objects.create(
+                user=transaction.sender,
+                transaction=transaction,
+                message=f"✅ Votre transfert de {transaction.amount_sender} {transaction.currency_sender} à {transaction.receiver.username} a été complété"
+            )
+            
+            # Envoyer WebSocket (à implémenter)
+            # from core.signals import send_transaction_notification
+            # send_transaction_notification(transaction)
+            
+        elif status == 'FAILED':
+            transaction.momo_status = 'FAILED'
+            transaction.save()
+            logger.warning(f"Transaction {transaction_id} échouée")
+            
+            # Retenter plus tard
+            process_momo_payment.apply_async(args=[transaction_id], countdown=300)
+            
+        else:  # PENDING
+            # Re-vérifier après 30 secondes
+            check_momo_status.apply_async(
+                args=[transaction_id, reference_id],
+                countdown=30
+            )
+            
+    except Transaction.DoesNotExist:
+        logger.error(f"Transaction {transaction_id} introuvable")
+    except Exception as e:
+        logger.exception(f"Erreur vérification statut: {e}")
+
+---
+
+FILE: transactions/models.py
+from django.db import models
+from accounts.models import User
+
+class Transaction(models.Model):
+    STATUS_CHOICES = (
+        ('PENDING', 'Pending'),
+        ('CONFIRMED', 'Confirmed'),
+        ('PAID', 'Paid'),
+        ('FAILED', 'Failed'),
+    )
+    
+    MOMO_STATUS_CHOICES = (
+        ('PENDING', 'Pending'),
+        ('SUCCESSFUL', 'Successful'),
+        ('FAILED', 'Failed'),
+    )
+
+    sender = models.ForeignKey(
+        User, 
+        on_delete=models.CASCADE, 
+        related_name='transactions_sent'
+    )
+    receiver = models.ForeignKey(
+        User, 
+        on_delete=models.CASCADE, 
+        related_name='transactions_received'
+    )
+
+    amount_sender = models.DecimalField(max_digits=12, decimal_places=2)
+    amount_receiver = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    currency_sender = models.CharField(max_length=5)
+    currency_receiver = models.CharField(max_length=5)
+    
+    conversion_rate = models.DecimalField(max_digits=12, decimal_places=6, null=True, blank=True)
+    
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='PENDING')
+    
+    proof = models.ImageField(upload_to='proofs/', null=True, blank=True)
+    is_verified = models.BooleanField(default=False)
+    
+    # MoMo fields
+    momo_reference_id = models.UUIDField(unique=True, null=True, blank=True)
+    momo_status = models.CharField(max_length=10, choices=MOMO_STATUS_CHOICES, null=True, blank=True)
+    momo_external_id = models.CharField(max_length=100, null=True, blank=True)
+    momo_payee_note = models.TextField(blank=True)
+    payment_retry_count = models.IntegerField(default=0)
+    
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.sender.username} → {self.receiver.username} : {self.amount_receiver} {self.currency_receiver} ({self.status})"
+
+
+class Notification(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE)
+    transaction = models.ForeignKey(Transaction, on_delete=models.CASCADE, null=True, blank=True)
+    message = models.TextField()
+    read_status = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    
+    def __str__(self):
+        return f"Notification pour {self.user.username}: {self.message[:50]}"
+
+---
+
+FILE: transactions/serializers.py
+from rest_framework import serializers
+from .models import Transaction
+from .utils import get_exchange_rate
+
+class TransactionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Transaction
+        fields = '__all__'
+        read_only_fields = ('status', 'amount_receiver', 'conversion_rate', 
+                           'is_verified', 'created_at', 'updated_at',
+                           'momo_reference_id', 'momo_status', 'momo_external_id',
+                           'payment_retry_count')
+
+    def create(self, validated_data):
+        # Calcul du taux de conversion si nécessaire
+        if not validated_data.get('amount_receiver'):
+            rate = get_exchange_rate(
+                validated_data['currency_sender'], 
+                validated_data['currency_receiver']
+            )
+            if rate:
+                validated_data['conversion_rate'] = rate
+                validated_data['amount_receiver'] = validated_data['amount_sender'] * rate
+        
+        return Transaction.objects.create(**validated_data)
+
+---
+
+FILE: transactions/consumers.py
+import json
+from channels.generic.websocket import AsyncWebsocketConsumer
+
+class NotificationConsumer(AsyncWebsocketConsumer):
+    async def connect(self):
+        user = self.scope["user"]
+        if user.is_anonymous:
+            await self.close()
+        else:
+            self.group_name = f"user_{user.id}"
+            await self.channel_layer.group_add(self.group_name, self.channel_name)
+            await self.accept()
+
+    async def disconnect(self, close_code):
+        if hasattr(self, 'group_name'):
+            await self.channel_layer.group_discard(self.group_name, self.channel_name)
+
+    async def send_notification(self, event):
+        """Reçoit une notification du backend"""
+        await self.send(text_data=json.dumps({
+            'type': 'notification',
+            'message': event['message']
+        }))
+
+---
+
+FILE: transactions/apps.py
+from django.apps import AppConfig
+
+
+class TransactionsConfig(AppConfig):
+    default_auto_field = 'django.db.models.BigAutoField'
+    name = 'transactions'
+
+---
+
+FILE: transactions/admin.py
+from django.contrib import admin
+from django.contrib import messages
+from django.urls import reverse
+from django.utils.html import format_html
+from .models import Transaction, Notification
+from payments.services.momo_transfer import send_transfer
+from payments.services.momo_status import check_transfer_status
+
+@admin.register(Transaction)
+class TransactionAdmin(admin.ModelAdmin):
+    list_display = ('id', 'sender_link', 'receiver_link', 'amount_sender', 'currency_sender', 
+                    'amount_receiver', 'currency_receiver', 'status', 'momo_status', 'created_at')
+    list_filter = ('status', 'momo_status', 'currency_sender', 'currency_receiver')
+    search_fields = ('sender__username', 'receiver__username', 'sender__email', 'receiver__email')
+    readonly_fields = ('sender', 'receiver', 'amount_sender', 'currency_sender', 
+                       'proof_preview', 'created_at', 'updated_at', 'momo_reference_id', 
+                       'momo_status', 'momo_external_id', 'payment_retry_count')
+    
+    fieldsets = (
+        ('Informations Transaction', {
+            'fields': ('sender', 'receiver', 'status')
+        }),
+        ('Montants (Lecture seule)', {
+            'fields': ('amount_sender', 'currency_sender', 'proof_preview')
+        }),
+        ('Montant à valider (Admin seulement)', {
+            'fields': ('amount_receiver', 'currency_receiver', 'conversion_rate'),
+            'description': 'Modifiez le montant à envoyer au receiver si nécessaire'
+        }),
+        ('Paiement Mobile Money', {
+            'fields': ('momo_status', 'momo_reference_id', 'momo_external_id', 'payment_retry_count'),
+            'classes': ('collapse',)
+        }),
+        ('Dates', {
+            'fields': ('created_at', 'updated_at'),
+            'classes': ('collapse',)
+        }),
+    )
+    
+    def sender_link(self, obj):
+        url = reverse('admin:accounts_user_change', args=[obj.sender.id])
+        return format_html('<a href="{}">{}</a>', url, obj.sender.username)
+    sender_link.short_description = 'Expéditeur'
+    
+    def receiver_link(self, obj):
+        url = reverse('admin:accounts_user_change', args=[obj.receiver.id])
+        return format_html('<a href="{}">{}</a>', url, obj.receiver.username)
+    receiver_link.short_description = 'Destinataire'
+    
+    def proof_preview(self, obj):
+        if obj.proof:
+            return format_html('<a href="{}" target="_blank">Voir la preuve</a>', obj.proof.url)
+        return "Aucune preuve"
+    proof_preview.short_description = 'Preuve'
+    
+    actions = ['confirm_transaction', 'retry_payment']
+    
+    def confirm_transaction(self, request, queryset):
+        """Action admin pour confirmer et déclencher paiement MoMo"""
+        for transaction in queryset.filter(status='PENDING'):
+            transaction.status = 'CONFIRMED'
+            transaction.save()
+            
+            # Déclencher paiement MoMo (à implémenter avec Celery)
+            from transactions.tasks import process_momo_payment
+            process_momo_payment.delay(transaction.id)
+            
+            messages.success(request, f"Transaction #{transaction.id} confirmée. Paiement MoMo déclenché.")
+    confirm_transaction.short_description = "Confirmer et payer les transactions sélectionnées"
+    
+    def retry_payment(self, request, queryset):
+        """Réessayer le paiement MoMo"""
+        for transaction in queryset.filter(momo_status='FAILED'):
+            from transactions.tasks import process_momo_payment
+            process_momo_payment.delay(transaction.id)
+            messages.success(request, f"Re-tentative de paiement pour transaction #{transaction.id}")
+    retry_payment.short_description = "Réessayer le paiement MoMo"
+    
+    def save_model(self, request, obj, form, change):
+        """Si admin modifie amount_receiver, recalculer le taux"""
+        if 'amount_receiver' in form.changed_data and obj.amount_receiver:
+            if obj.amount_sender and obj.amount_receiver:
+                obj.conversion_rate = obj.amount_receiver / obj.amount_sender
+        super().save_model(request, obj, form, change)
+
+
+@admin.register(Notification)
+class NotificationAdmin(admin.ModelAdmin):
+    list_display = ('user', 'message_preview', 'read_status', 'created_at')
+    list_filter = ('read_status', 'created_at')
+    search_fields = ('user__username', 'message')
+    readonly_fields = ('user', 'transaction', 'message', 'created_at')
+    
+    def message_preview(self, obj):
+        return obj.message[:100] + '...' if len(obj.message) > 100 else obj.message
+    message_preview.short_description = 'Message'
+
+---
+
+FILE: transactions/utils.py
+import requests
+from PIL import Image
+import pytesseract
+from io import BytesIO
+from reportlab.pdfgen import canvas
+from django.http import FileResponse
+from channels.layers import get_channel_layer
+from asgiref.sync import async_to_sync
+import logging
+
+logger = logging.getLogger(__name__)
+
+def get_exchange_rate(from_currency: str, to_currency: str):
+    """Récupère le taux de change via API externe"""
+    try:
+        url = f'https://api.exchangerate.host/convert?from={from_currency}&to={to_currency}&amount=1'
+        response = requests.get(url, timeout=10)
+        data = response.json()
+        if data.get('success'):
+            return float(data['result'])
+    except Exception as e:
+        logger.error(f"Erreur taux de change: {e}")
+    
+    # Fallback rates
+    fallback = {
+        ('XAF', 'RWF'): 1.50,
+        ('RWF', 'XAF'): 0.66,
+        ('USD', 'RWF'): 1100,
+        ('EUR', 'RWF'): 1200,
+    }
+    return fallback.get((from_currency, to_currency), 1.0)
+
+def verify_proof(proof_path, amount_expected):
+    """Vérifie le reçu via OCR (optionnel)"""
+    try:
+        img = Image.open(proof_path)
+        text = pytesseract.image_to_string(img)
+        return str(amount_expected) in text
+    except Exception as e:
+        logger.error(f"Erreur OCR: {e}")
+        return False
+
+def send_transaction_notification(transaction):
+    """Envoie notification WebSocket"""
+    try:
+        channel_layer = get_channel_layer()
+        
+        # Notification pour le receiver
+        message_receiver = f"💰 Vous avez reçu {transaction.amount_receiver} {transaction.currency_receiver} de {transaction.sender.username}"
+        async_to_sync(channel_layer.group_send)(
+            f"user_{transaction.receiver.id}",
+            {"type": "send_notification", "message": message_receiver}
+        )
+        
+        # Notification pour le sender
+        message_sender = f"✅ Votre transfert de {transaction.amount_sender} {transaction.currency_sender} à {transaction.receiver.username} a été traité"
+        async_to_sync(channel_layer.group_send)(
+            f"user_{transaction.sender.id}",
+            {"type": "send_notification", "message": message_sender}
+        )
+    except Exception as e:
+        logger.error(f"Erreur envoi notification: {e}")
+
+def generate_receipt(transaction):
+    """Génère un reçu PDF"""
+    buffer = BytesIO()
+    p = canvas.Canvas(buffer)
+    
+    y = 800
+    p.drawString(100, y, f"=" * 50)
+    p.drawString(100, y - 20, f"REÇU DE TRANSFERT MONEYTRANSFER")
+    p.drawString(100, y - 40, f"=" * 50)
+    p.drawString(100, y - 70, f"Transaction ID: {transaction.id}")
+    p.drawString(100, y - 90, f"Date: {transaction.created_at.strftime('%d/%m/%Y %H:%M')}")
+    p.drawString(100, y - 120, f"Expéditeur: {transaction.sender.username}")
+    p.drawString(100, y - 140, f"Destinataire: {transaction.receiver.username}")
+    p.drawString(100, y - 170, f"Montant envoyé: {transaction.amount_sender} {transaction.currency_sender}")
+    p.drawString(100, y - 190, f"Montant reçu: {transaction.amount_receiver} {transaction.currency_receiver}")
+    p.drawString(100, y - 210, f"Taux de change: {transaction.conversion_rate}")
+    p.drawString(100, y - 240, f"Statut: {transaction.status}")
+    
+    if transaction.momo_status == 'SUCCESSFUL':
+        p.drawString(100, y - 260, f"Référence MoMo: {transaction.momo_reference_id}")
+    
+    p.drawString(100, y - 300, f"=" * 50)
+    p.drawString(100, y - 320, f"Merci d'utiliser MoneyTransfer!")
+    
+    p.showPage()
+    p.save()
+    buffer.seek(0)
+    
+    return FileResponse(buffer, as_attachment=True, filename=f'receipt_{transaction.id}.pdf')
+
+---
+
+FILE: transactions/routing.py
+from django.urls import re_path
+from . import consumers
+
+websocket_urlpatterns = [
+    re_path(r'ws/notifications/$', consumers.NotificationConsumer.as_asgi()),
+]
+
+---
+
+FILE: transactions/tests.py
+from django.test import TestCase
+
+# Create your tests here.
+
+---
+
+FILE: transactions/urls.py
+from django.urls import path
+from .views import TransactionCreateView, TransactionListView, TransactionConfirmView, TransactionReceiptView
+
+urlpatterns = [
+    path('', TransactionListView.as_view(), name='transaction-list'),  # GET
+    path('create/', TransactionCreateView.as_view(), name='transaction-create'),  # POST
+    path('<int:pk>/confirm/', TransactionConfirmView.as_view(), name='transaction-confirm'),
+    path('receipt/<int:pk>/', TransactionReceiptView.as_view(), name='transaction-receipt'),
+]
+
+---
+
+FILE: transactions/views.py
+from rest_framework import generics, permissions
+from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.views import APIView
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from django.shortcuts import get_object_or_404
+from .models import Transaction
+from .serializers import TransactionSerializer
+from .utils import generate_receipt, send_transaction_notification
+
+# --- Create transaction ---
+class TransactionCreateView(generics.CreateAPIView):
+    queryset = Transaction.objects.all()
+    serializer_class = TransactionSerializer
+    parser_classes=[MultiPartParser, FormParser]   
+    permission_classes=[IsAuthenticated]
+# --- List transactions for sender/receiver ---
+class TransactionListView(generics.ListAPIView):
+    serializer_class = TransactionSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        return Transaction.objects.filter(sender=user) | Transaction.objects.filter(receiver=user)
+
+# --- Confirm transaction (receiver) ---
+class TransactionConfirmView(generics.UpdateAPIView):
+    queryset = Transaction.objects.all()
+    serializer_class = TransactionSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def patch(self, request, *args, **kwargs):
+        transaction = self.get_object()
+        user = request.user
+        if transaction.receiver != user:
+            return Response({"detail": "Unauthorized"}, status=403)
+        
+        transaction.status = 'CONFIRMED'
+        transaction.save()
+
+        # Notification en temps réel au sender
+        send_transaction_notification(transaction)
+
+        return Response({"detail": "Transaction confirmed"})
+
+# --- Download PDF receipt ---
+class TransactionReceiptView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        transaction = get_object_or_404(Transaction, pk=pk)
+        user = request.user
+        if transaction.sender != user and transaction.receiver != user:
+            return Response({"detail": "Unauthorized"}, status=403)
+        
+        # Génère et retourne le PDF
+        return generate_receipt(transaction)
+
+---
+-e 
+---
+
+FILE: ./transactions/signals.py
+from django.db.models.signals import post_migrate
+from django.dispatch import receiver
+from .models import FeeConfiguration
+
+@receiver(post_migrate)
+def create_default_fee_config(sender, **kwargs):
+    if sender.name == 'transactions':
+        if not FeeConfiguration.objects.exists():
+            FeeConfiguration.objects.create(
+                fee_percentage=12.00,
+                comment="Configuration initiale: 12% de frais"
+            )
+            print("✅ Configuration des frais par défaut créée (12%)")
+-e 
+---
+
+FILE: ./transactions/tasks.py
+cat > transactions/tasks.py << 'EOF'
+from celery import shared_task
+from django.core.cache import cache
+from decimal import Decimal
+import logging
+import requests
+
+from .models import Transaction, Notification
+from payments.services.momo_auth import get_access_token
+from payments.services.momo_transfer import send_transfer
+from payments.services.momo_status import check_transfer_status
+
+logger = logging.getLogger(__name__)
+
+def get_exchange_rate(from_currency, to_currency):
+    """Récupère le taux de change via API externe"""
+    try:
+        # Utiliser exchangerate.host (gratuit)
+        url = f"https://api.exchangerate.host/convert?from={from_currency}&to={to_currency}&amount=1"
+        response = requests.get(url, timeout=10)
+        data = response.json()
+        if data.get('success'):
+            return Decimal(str(data['result']))
+    except Exception as e:
+        logger.error(f"Erreur taux de change: {e}")
+    
+    # Fallback rates
+    fallback_rates = {
+        ('XAF', 'RWF'): Decimal('1.50'),
+        ('RWF', 'XAF'): Decimal('0.66'),
+        ('USD', 'RWF'): Decimal('1100'),
+        ('EUR', 'RWF'): Decimal('1200'),
+    }
+    return fallback_rates.get((from_currency, to_currency), Decimal('1'))
+
+
+@shared_task(bind=True, max_retries=3)
+def process_momo_payment(self, transaction_id):
+    """Tâche principale pour envoyer le paiement MoMo"""
+    try:
+        transaction = Transaction.objects.get(id=transaction_id)
+        logger.info(f"Processing payment for transaction {transaction_id}")
+        
+        # 1. Vérifier si déjà payé
+        if transaction.status == 'PAID':
+            logger.info(f"Transaction {transaction_id} déjà payée")
+            return {'status': 'ALREADY_PAID'}
+        
+        # 2. Calculer conversion sur le montant APRÈS FRAIS
+        if not transaction.amount_receiver or not transaction.conversion_rate:
+            rate = get_exchange_rate(transaction.currency_sender, transaction.currency_receiver)
+            transaction.conversion_rate = rate
+            
+            # ✅ IMPORTANT: Utiliser amount_after_fees (montant après déduction des frais)
+            # au lieu de amount_sender (montant brut envoyé par le sender)
+            if transaction.amount_after_fees:
+                transaction.amount_receiver = transaction.amount_after_fees * rate
+            else:
+                # Fallback: calculer les frais si non existants
+                fee_amount = (transaction.amount_sender * transaction.fee_percentage) / 100
+                amount_after_fees = transaction.amount_sender - fee_amount
+                transaction.amount_receiver = amount_after_fees * rate
+            
+            transaction.amount_receiver = transaction.amount_receiver.quantize(Decimal('0.01'))
+            transaction.save()
+            logger.info(f"Taux appliqué: {rate}, montant après frais: {transaction.amount_after_fees}, "
+                       f"montant receiver: {transaction.amount_receiver}")
+        
+        # 3. Envoyer à MoMo (le montant envoyé est amount_receiver)
+        result = send_transfer(transaction)
+        
+        if result.get('status') == 'PENDING':
+            transaction.momo_reference_id = result['reference_id']
+            transaction.momo_status = 'PENDING'
+            transaction.save()
+            
+            # 4. Vérification différée
+            check_momo_status.apply_async(
+                args=[transaction_id, str(result['reference_id'])],
+                countdown=10
+            )
+            return {'status': 'PENDING', 'reference_id': str(result['reference_id'])}
+        else:
+            transaction.momo_status = 'FAILED'
+            transaction.save()
+            logger.error(f"MoMo transfer failed: {result}")
+            
+            if self.request.retries < self.max_retries:
+                raise self.retry(countdown=120)
+            return {'status': 'FAILED', 'error': result.get('error')}
+            
+    except Transaction.DoesNotExist:
+        logger.error(f"Transaction {transaction_id} n'existe pas")
+        return {'status': 'ERROR', 'error': 'Transaction not found'}
+    except Exception as e:
+        logger.exception(f"Erreur inattendue: {e}")
+        if self.request.retries < self.max_retries:
+            raise self.retry(countdown=120)
+        return {'status': 'ERROR', 'error': str(e)}
+
+
+@shared_task
+def check_momo_status(transaction_id, reference_id):
+    """Vérifie le statut du paiement MoMo"""
+    try:
+        transaction = Transaction.objects.get(id=transaction_id)
+        status = check_transfer_status(reference_id)
+        
+        if status == 'SUCCESSFUL':
+            transaction.momo_status = 'SUCCESSFUL'
+            transaction.status = 'PAID'
+            transaction.save()
+            logger.info(f"Transaction {transaction_id} payée avec succès! "
+                       f"Montant reçu par le receiver: {transaction.amount_receiver} {transaction.currency_receiver}")
+            
+            # Créer notification pour le receiver
+            Notification.objects.create(
+                user=transaction.receiver,
+                transaction=transaction,
+                message=f"✅ Vous avez reçu {transaction.amount_receiver} {transaction.currency_receiver} de {transaction.sender.username} (frais: {transaction.fee_percentage}%)"
+            )
+            
+            # Créer notification pour le sender
+            Notification.objects.create(
+                user=transaction.sender,
+                transaction=transaction,
+                message=f"✅ Votre transfert de {transaction.amount_sender} {transaction.currency_sender} à {transaction.receiver.username} a été complété. Frais: {transaction.fee_amount} {transaction.currency_sender} ({transaction.fee_percentage}%)"
+            )
+            
+            # Envoyer WebSocket
+            try:
+                from .utils import send_transaction_notification
+                send_transaction_notification(transaction)
+            except Exception as ws_error:
+                logger.warning(f"WebSocket non disponible: {ws_error}")
+            
+        elif status == 'FAILED':
+            transaction.momo_status = 'FAILED'
+            transaction.save()
+            logger.warning(f"Transaction {transaction_id} échouée")
+            
+            # Retenter plus tard
+            process_momo_payment.apply_async(args=[transaction_id], countdown=300)
+            
+        else:  # PENDING
+            # Re-vérifier après 30 secondes
+            check_momo_status.apply_async(
+                args=[transaction_id, reference_id],
+                countdown=30
+            )
+            
+    except Transaction.DoesNotExist:
+        logger.error(f"Transaction {transaction_id} introuvable")
+    except Exception as e:
+        logger.exception(f"Erreur vérification statut: {e}")
+EOF-e 
+---
+
+FILE: ./transactions/models.py
+from django.db import models
+from accounts.models import User
+
+class Transaction(models.Model):
+    STATUS_CHOICES = (
+        ('PENDING', 'Pending'),
+        ('CONFIRMED', 'Confirmed'),
+        ('PAID', 'Paid'),
+        ('FAILED', 'Failed'),
+    )
+    
+    MOMO_STATUS_CHOICES = (
+        ('PENDING', 'Pending'),
+        ('SUCCESSFUL', 'Successful'),
+        ('FAILED', 'Failed'),
+    )
+
+    sender = models.ForeignKey(
+        User, 
+        on_delete=models.CASCADE, 
+        related_name='transactions_sent'
+    )
+    receiver = models.ForeignKey(
+        User, 
+        on_delete=models.CASCADE, 
+        related_name='transactions_received'
+    )
+
+    # Montants
+    amount_sender = models.DecimalField(max_digits=12, decimal_places=2)
+    amount_receiver = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    currency_sender = models.CharField(max_length=5)
+    currency_receiver = models.CharField(max_length=5)
+    
+    # Frais (NOUVEAU)
+    fee_percentage = models.DecimalField(max_digits=5, decimal_places=2, default=12.00)  # 12% par défaut
+    fee_amount = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    amount_after_fees = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    
+    conversion_rate = models.DecimalField(max_digits=12, decimal_places=6, null=True, blank=True)
+    
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='PENDING')
+    
+    proof = models.ImageField(upload_to='proofs/', null=True, blank=True)
+    is_verified = models.BooleanField(default=False)
+    
+    # MoMo fields
+    momo_reference_id = models.UUIDField(unique=True, null=True, blank=True)
+    momo_status = models.CharField(max_length=10, choices=MOMO_STATUS_CHOICES, null=True, blank=True)
+    momo_external_id = models.CharField(max_length=100, null=True, blank=True)
+    momo_payee_note = models.TextField(blank=True)
+    payment_retry_count = models.IntegerField(default=0)
+    
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.sender.username} → {self.receiver.username} : {self.amount_receiver} {self.currency_receiver} ({self.status})"
+    
+    def calculate_fees(self):
+        """Calcule les frais basés sur le pourcentage"""
+        if self.amount_sender and self.fee_percentage:
+            self.fee_amount = (self.amount_sender * self.fee_percentage) / 100
+            self.amount_after_fees = self.amount_sender - self.fee_amount
+            return self.amount_after_fees
+        return self.amount_sender
+
+
+class Notification(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE)
+    transaction = models.ForeignKey(Transaction, on_delete=models.CASCADE, null=True, blank=True)
+    message = models.TextField()
+    read_status = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    
+    def __str__(self):
+        return f"Notification pour {self.user.username}: {self.message[:50]}"
+
+
+class FeeConfiguration(models.Model):
+    """Configuration globale des frais (modifiable par admin)"""
+    fee_percentage = models.DecimalField(max_digits=5, decimal_places=2, default=12.00)
+    updated_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    comment = models.TextField(blank=True)
+    
+    def __str__(self):
+        return f"Frais: {self.fee_percentage}% (mis à jour le {self.updated_at})"
+    
+    class Meta:
+        verbose_name = "Configuration des frais"
+        verbose_name_plural = "Configurations des frais"
+-e 
+---
+
+FILE: ./transactions/admin_fees.py
+from django.contrib import admin
+from django.contrib import messages
+from .models import FeeConfiguration
+
+@admin.register(FeeConfiguration)
+class FeeConfigurationAdmin(admin.ModelAdmin):
+    list_display = ('fee_percentage', 'updated_by', 'updated_at', 'comment')
+    readonly_fields = ('updated_by', 'updated_at')
+    
+    fieldsets = (
+        ('Configuration des frais de transaction', {
+            'fields': ('fee_percentage', 'comment'),
+            'description': 'Les frais sont appliqués au montant envoyé par le sender. Exemple: si frais=12%, pour que le receiver recoive 10000, le sender doit envoyer 11364.'
+        }),
+    )
+    
+    def save_model(self, request, obj, form, change):
+        obj.updated_by = request.user
+        messages.success(request, f"✅ Frais modifiés à {obj.fee_percentage}%")
+        super().save_model(request, obj, form, change)
+    
+    def has_add_permission(self, request):
+        # Une seule configuration à la fois
+        return not FeeConfiguration.objects.exists()
+    
+    def has_delete_permission(self, request, obj=None):
+        return False
+-e 
+---
+
+FILE: ./transactions/serializers.py
+from rest_framework import serializers
+from decimal import Decimal
+from .models import Transaction, FeeConfiguration
+from .utils import get_exchange_rate
+
+class TransactionSerializer(serializers.ModelSerializer):
+    fee_percentage_display = serializers.SerializerMethodField()
+    estimated_receiver_amount = serializers.SerializerMethodField()
+    
+    class Meta:
+        model = Transaction
+        fields = '__all__'
+        read_only_fields = ('status', 'amount_receiver', 'conversion_rate', 
+                           'is_verified', 'created_at', 'updated_at',
+                           'momo_reference_id', 'momo_status', 'momo_external_id',
+                           'payment_retry_count', 'fee_amount', 'amount_after_fees')
+    
+    def get_fee_percentage_display(self, obj):
+        return f"{obj.fee_percentage}%"
+    
+    def get_estimated_receiver_amount(self, obj):
+        if obj.amount_sender and obj.conversion_rate:
+            after_fees = obj.amount_sender - ((obj.amount_sender * obj.fee_percentage) / 100)
+            return after_fees * obj.conversion_rate
+        return None
+
+    def create(self, validated_data):
+        fee_config = FeeConfiguration.objects.first()
+        if fee_config:
+            validated_data['fee_percentage'] = fee_config.fee_percentage
+        
+        amount_sender = validated_data['amount_sender']
+        fee_percentage = validated_data.get('fee_percentage', 12)
+        fee_amount = (amount_sender * fee_percentage) / 100
+        amount_after_fees = amount_sender - fee_amount
+        
+        validated_data['fee_amount'] = fee_amount
+        validated_data['amount_after_fees'] = amount_after_fees
+        
+        rate = get_exchange_rate(
+            validated_data['currency_sender'], 
+            validated_data['currency_receiver']
+        )
+        if rate:
+            validated_data['conversion_rate'] = rate
+            validated_data['amount_receiver'] = amount_after_fees * rate
+        
+        return Transaction.objects.create(**validated_data)
+-e 
+---
+
+FILE: ./transactions/views_fees.py
+from rest_framework.views import APIView
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework import status
+from decimal import Decimal
+from .models import FeeConfiguration
+from .utils import get_exchange_rate
+
+class GetFeeInfoView(APIView):
+    """API pour que le client voit les frais avant d'initier une transaction"""
+    permission_classes = [IsAuthenticated]
+    
+    def get(self, request):
+        fee_config = FeeConfiguration.objects.first()
+        fee_percentage = fee_config.fee_percentage if fee_config else Decimal('12.00')
+        
+        return Response({
+            'fee_percentage': float(fee_percentage),
+            'description': f'Frais de transaction: {fee_percentage}% du montant envoyé',
+            'example': {
+                'amount_sent': 10000,
+                'fees': float(10000 * fee_percentage / 100),
+                'amount_after_fees': float(10000 - (10000 * fee_percentage / 100))
+            }
+        })
+    
+    def post(self, request):
+        """Calcule les frais pour un montant et une devise donnés"""
+        amount = Decimal(str(request.data.get('amount', 0)))
+        from_currency = request.data.get('from_currency', 'XAF')
+        to_currency = request.data.get('to_currency', 'RWF')
+        
+        if amount <= 0:
+            return Response({'error': 'Montant invalide'}, status=status.HTTP_400_BAD_REQUEST)
+        
+        fee_config = FeeConfiguration.objects.first()
+        fee_percentage = fee_config.fee_percentage if fee_config else Decimal('12.00')
+        
+        fees = (amount * fee_percentage) / 100
+        amount_after_fees = amount - fees
+        
+        # Taux de conversion
+        rate = get_exchange_rate(from_currency, to_currency)
+        if rate:
+            receiver_amount = amount_after_fees * rate
+        else:
+            receiver_amount = None
+        
+        return Response({
+            'amount_sent': float(amount),
+            'currency_sent': from_currency,
+            'fee_percentage': float(fee_percentage),
+            'fee_amount': float(fees),
+            'amount_after_fees': float(amount_after_fees),
+            'exchange_rate': float(rate) if rate else None,
+            'estimated_receiver_amount': float(receiver_amount) if receiver_amount else None,
+            'currency_receiver': to_currency,
+            'calculation': f"{amount} {from_currency} - {fee_percentage}% = {amount_after_fees} {from_currency} → {receiver_amount} {to_currency}"
+        })
+-e 
+---
+
+FILE: ./transactions/consumers.py
+import json
+from channels.generic.websocket import AsyncWebsocketConsumer
+
+class NotificationConsumer(AsyncWebsocketConsumer):
+    async def connect(self):
+        user = self.scope["user"]
+        if user.is_anonymous:
+            await self.close()
+        else:
+            self.group_name = f"user_{user.id}"
+            await self.channel_layer.group_add(self.group_name, self.channel_name)
+            await self.accept()
+
+    async def disconnect(self, close_code):
+        if hasattr(self, 'group_name'):
+            await self.channel_layer.group_discard(self.group_name, self.channel_name)
+
+    async def send_notification(self, event):
+        """Reçoit une notification du backend"""
+        await self.send(text_data=json.dumps({
+            'type': 'notification',
+            'message': event['message']
+        }))
+-e 
+---
+
+FILE: ./transactions/apps.py
+from django.apps import AppConfig
+
+
+class TransactionsConfig(AppConfig):
+    default_auto_field = 'django.db.models.BigAutoField'
+    name = 'transactions'
+
+    def ready(self):
+        import transactions.signals
+-e 
+---
+
+FILE: ./transactions/admin.py
+from django.contrib import admin
+from django.contrib import messages
+from django.urls import reverse
+from django.utils.html import format_html
+from django.utils.safestring import mark_safe
+from .models import Transaction, Notification, FeeConfiguration
+
+@admin.register(Transaction)
+class TransactionAdmin(admin.ModelAdmin):
+    list_display = ('id', 'sender_link', 'receiver_link', 'amount_sender', 'fee_display', 
+                    'amount_after_fees_display', 'amount_receiver', 'status', 'momo_status', 'created_at')
+    list_filter = ('status', 'momo_status', 'currency_sender', 'currency_receiver')
+    search_fields = ('sender__username', 'receiver__username', 'sender__email', 'receiver__email')
+    readonly_fields = ('sender', 'receiver', 'amount_sender', 'currency_sender', 
+                       'proof_preview', 'created_at', 'updated_at', 'momo_reference_id', 
+                       'momo_status', 'momo_external_id', 'payment_retry_count',
+                       'fee_percentage', 'fee_amount', 'amount_after_fees')
+    
+    fieldsets = (
+        ('Informations Transaction', {
+            'fields': ('sender', 'receiver', 'status')
+        }),
+        ('Montants envoyés (Lecture seule)', {
+            'fields': ('amount_sender', 'currency_sender', 'proof_preview')
+        }),
+        ('💰 Frais de transaction', {
+            'fields': ('fee_percentage', 'fee_amount', 'amount_after_fees'),
+            'description': mark_safe('<strong>⚠️ Important:</strong> Les frais sont déduits du montant envoyé. '
+                                    'Le montant après frais sera converti dans la devise du receiver.')
+        }),
+        ('Montant à recevoir (Admin seulement)', {
+            'fields': ('amount_receiver', 'currency_receiver', 'conversion_rate'),
+            'description': 'Le receiver recevra ce montant (déjà converti et après déduction des frais)'
+        }),
+        ('Paiement Mobile Money', {
+            'fields': ('momo_status', 'momo_reference_id', 'momo_external_id', 'payment_retry_count'),
+            'classes': ('collapse',)
+        }),
+        ('Dates', {
+            'fields': ('created_at', 'updated_at'),
+            'classes': ('collapse',)
+        }),
+    )
+    
+    def sender_link(self, obj):
+        url = reverse('admin:accounts_user_change', args=[obj.sender.id])
+        return format_html('<a href="{}">{}</a>', url, obj.sender.username)
+    sender_link.short_description = 'Expéditeur'
+    
+    def receiver_link(self, obj):
+        url = reverse('admin:accounts_user_change', args=[obj.receiver.id])
+        return format_html('<a href="{}">{}</a>', url, obj.receiver.username)
+    receiver_link.short_description = 'Destinataire'
+    
+    def fee_display(self, obj):
+        return f"{obj.fee_percentage}%"
+    fee_display.short_description = 'Frais %'
+    
+    def amount_after_fees_display(self, obj):
+        if obj.amount_after_fees:
+            return f"{obj.amount_after_fees} {obj.currency_sender}"
+        return "-"
+    amount_after_fees_display.short_description = 'Après frais'
+    
+    def proof_preview(self, obj):
+        if obj.proof:
+            return format_html('<a href="{}" target="_blank">Voir la preuve</a>', obj.proof.url)
+        return "Aucune preuve"
+    proof_preview.short_description = 'Preuve'
+    
+    actions = ['confirm_transaction', 'retry_payment']
+    
+    def confirm_transaction(self, request, queryset):
+        """Action admin pour confirmer et déclencher paiement MoMo"""
+        for transaction in queryset.filter(status='PENDING'):
+            transaction.status = 'CONFIRMED'
+            transaction.save()
+            
+            from transactions.tasks import process_momo_payment
+            process_momo_payment.delay(transaction.id)
+            
+            messages.success(request, f"Transaction #{transaction.id} confirmée. Paiement MoMo déclenché.")
+    confirm_transaction.short_description = "Confirmer et payer les transactions sélectionnées"
+    
+    def retry_payment(self, request, queryset):
+        """Réessayer le paiement MoMo"""
+        for transaction in queryset.filter(momo_status='FAILED'):
+            from transactions.tasks import process_momo_payment
+            process_momo_payment.delay(transaction.id)
+            messages.success(request, f"Re-tentative de paiement pour transaction #{transaction.id}")
+    retry_payment.short_description = "Réessayer le paiement MoMo"
+    
+    def save_model(self, request, obj, form, change):
+        """Si admin modifie amount_receiver, recalculer le taux"""
+        if 'amount_receiver' in form.changed_data and obj.amount_receiver:
+            if obj.amount_after_fees and obj.amount_receiver:
+                obj.conversion_rate = obj.amount_receiver / obj.amount_after_fees
+        super().save_model(request, obj, form, change)
+
+
+@admin.register(Notification)
+class NotificationAdmin(admin.ModelAdmin):
+    list_display = ('user', 'message_preview', 'read_status', 'created_at')
+    list_filter = ('read_status', 'created_at')
+    search_fields = ('user__username', 'message')
+    readonly_fields = ('user', 'transaction', 'message', 'created_at')
+    
+    def message_preview(self, obj):
+        return obj.message[:100] + '...' if len(obj.message) > 100 else obj.message
+    message_preview.short_description = 'Message'
+-e 
+---
+
+FILE: ./transactions/utils.py
+import requests
+from PIL import Image
+import pytesseract
+from io import BytesIO
+from reportlab.pdfgen import canvas
+from django.http import FileResponse
+from channels.layers import get_channel_layer
+from asgiref.sync import async_to_sync
+import logging
+
+logger = logging.getLogger(__name__)
+
+def get_exchange_rate(from_currency: str, to_currency: str):
+    """Récupère le taux de change via API externe"""
+    try:
+        url = f'https://api.exchangerate.host/convert?from={from_currency}&to={to_currency}&amount=1'
+        response = requests.get(url, timeout=10)
+        data = response.json()
+        if data.get('success'):
+            return float(data['result'])
+    except Exception as e:
+        logger.error(f"Erreur taux de change: {e}")
+    
+    # Fallback rates
+    fallback = {
+        ('XAF', 'RWF'): 1.50,
+        ('RWF', 'XAF'): 0.66,
+        ('USD', 'RWF'): 1100,
+        ('EUR', 'RWF'): 1200,
+    }
+    return fallback.get((from_currency, to_currency), 1.0)
+
+def verify_proof(proof_path, amount_expected):
+    """Vérifie le reçu via OCR (optionnel)"""
+    try:
+        img = Image.open(proof_path)
+        text = pytesseract.image_to_string(img)
+        return str(amount_expected) in text
+    except Exception as e:
+        logger.error(f"Erreur OCR: {e}")
+        return False
+
+def send_transaction_notification(transaction):
+    """Envoie notification WebSocket"""
+    try:
+        channel_layer = get_channel_layer()
+        
+        # Notification pour le receiver
+        message_receiver = f"💰 Vous avez reçu {transaction.amount_receiver} {transaction.currency_receiver} de {transaction.sender.username}"
+        async_to_sync(channel_layer.group_send)(
+            f"user_{transaction.receiver.id}",
+            {"type": "send_notification", "message": message_receiver}
+        )
+        
+        # Notification pour le sender
+        message_sender = f"✅ Votre transfert de {transaction.amount_sender} {transaction.currency_sender} à {transaction.receiver.username} a été traité"
+        async_to_sync(channel_layer.group_send)(
+            f"user_{transaction.sender.id}",
+            {"type": "send_notification", "message": message_sender}
+        )
+    except Exception as e:
+        logger.error(f"Erreur envoi notification: {e}")
+
+def generate_receipt(transaction):
+    """Génère un reçu PDF"""
+    buffer = BytesIO()
+    p = canvas.Canvas(buffer)
+    
+    y = 800
+    p.drawString(100, y, f"=" * 50)
+    p.drawString(100, y - 20, f"REÇU DE TRANSFERT MONEYTRANSFER")
+    p.drawString(100, y - 40, f"=" * 50)
+    p.drawString(100, y - 70, f"Transaction ID: {transaction.id}")
+    p.drawString(100, y - 90, f"Date: {transaction.created_at.strftime('%d/%m/%Y %H:%M')}")
+    p.drawString(100, y - 120, f"Expéditeur: {transaction.sender.username}")
+    p.drawString(100, y - 140, f"Destinataire: {transaction.receiver.username}")
+    p.drawString(100, y - 170, f"Montant envoyé: {transaction.amount_sender} {transaction.currency_sender}")
+    p.drawString(100, y - 190, f"Montant reçu: {transaction.amount_receiver} {transaction.currency_receiver}")
+    p.drawString(100, y - 210, f"Taux de change: {transaction.conversion_rate}")
+    p.drawString(100, y - 240, f"Statut: {transaction.status}")
+    
+    if transaction.momo_status == 'SUCCESSFUL':
+        p.drawString(100, y - 260, f"Référence MoMo: {transaction.momo_reference_id}")
+    
+    p.drawString(100, y - 300, f"=" * 50)
+    p.drawString(100, y - 320, f"Merci d'utiliser MoneyTransfer!")
+    
+    p.showPage()
+    p.save()
+    buffer.seek(0)
+    
+    return FileResponse(buffer, as_attachment=True, filename=f'receipt_{transaction.id}.pdf')
+-e 
+---
+
+FILE: ./transactions/routing.py
+from django.urls import re_path
+from . import consumers
+
+websocket_urlpatterns = [
+    re_path(r'ws/notifications/$', consumers.NotificationConsumer.as_asgi()),
+]
+-e 
+---
+
+FILE: ./transactions/tests.py
+from django.test import TestCase
+
+# Create your tests here.
+-e 
+---
+
+FILE: ./transactions/urls.py
+from django.urls import path
+from .views import TransactionCreateView, TransactionListView, TransactionConfirmView, TransactionReceiptView
+
+urlpatterns = [
+    path('', TransactionListView.as_view(), name='transaction-list'),  # GET
+    path('create/', TransactionCreateView.as_view(), name='transaction-create'),  # POST
+    path('<int:pk>/confirm/', TransactionConfirmView.as_view(), name='transaction-confirm'),
+    path('receipt/<int:pk>/', TransactionReceiptView.as_view(), name='transaction-receipt'),
+]
+
+# URLs pour les frais
+from .views_fees import GetFeeInfoView
+
+urlpatterns += [
+    path('fees/info/', GetFeeInfoView.as_view(), name='fee-info'),
+]
+
+# URLs pour validation des montants
+from .views_validation import ValidateTransactionView, SimulateTransactionView
+
+urlpatterns += [
+    path('validate/', ValidateTransactionView.as_view(), name='validate-transaction'),
+    path('simulate/', SimulateTransactionView.as_view(), name='simulate-transaction'),
+]
+
+# URLs pour validation des montants
+from .views_validation import ValidateTransactionView, SimulateTransactionView
+
+urlpatterns += [
+    path('validate/', ValidateTransactionView.as_view(), name='validate-transaction'),
+    path('simulate/', SimulateTransactionView.as_view(), name='simulate-transaction'),
+]
+-e 
+---
+
+FILE: ./transactions/views_validation.py
+from rest_framework.views import APIView
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework import status
+from decimal import Decimal, ROUND_HALF_UP
+from .models import FeeConfiguration
+from .utils import get_exchange_rate
+
+class ValidateTransactionView(APIView):
+    """
+    API de validation AVANT création de transaction
+    Vérifie que les montants sont cohérents avec les frais
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def post(self, request):
+        data = request.data
+        receiver_amount = Decimal(str(data.get('receiver_amount', 0)))
+        sender_amount = Decimal(str(data.get('sender_amount', 0)))
+        from_currency = data.get('from_currency', 'XAF')
+        to_currency = data.get('to_currency', 'RWF')
+        
+        # Récupérer la configuration des frais
+        fee_config = FeeConfiguration.objects.first()
+        fee_percentage = fee_config.fee_percentage if fee_config else Decimal('12.00')
+        
+        # Calculer le montant correct que le sender DOIT envoyer
+        # pour que le receiver recoive receiver_amount APRÈS frais
+        correct_sender_amount = receiver_amount / (1 - fee_percentage / 100)
+        correct_sender_amount = correct_sender_amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        
+        # Tolérance de 1 unité (pour éviter les problèmes d'arrondi)
+        tolerance = Decimal('1.00')
+        is_valid = abs(sender_amount - correct_sender_amount) <= tolerance
+        
+        # Calcul du taux de conversion si demandé
+        rate = get_exchange_rate(from_currency, to_currency) if from_currency != to_currency else Decimal('1')
+        converted_amount = None
+        if rate:
+            converted_amount = (sender_amount - (sender_amount * fee_percentage / 100)) * rate
+            converted_amount = converted_amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        
+        response_data = {
+            'is_valid': is_valid,
+            'validation': {
+                'status': 'OK' if is_valid else 'INVALID',
+                'message': self._get_validation_message(is_valid, sender_amount, correct_sender_amount)
+            },
+            'fee_percentage': float(fee_percentage),
+            'user_input': {
+                'sender_amount': float(sender_amount),
+                'receiver_amount': float(receiver_amount),
+                'from_currency': from_currency,
+                'to_currency': to_currency
+            },
+            'calculations': {
+                'required_sender_amount': float(correct_sender_amount),
+                'difference': float(abs(sender_amount - correct_sender_amount)),
+                'fee_amount': float(sender_amount * fee_percentage / 100),
+                'amount_after_fees': float(sender_amount - (sender_amount * fee_percentage / 100))
+            }
+        }
+        
+        # Ajouter la conversion si disponible
+        if rate and converted_amount:
+            response_data['calculations']['exchange_rate'] = float(rate)
+            response_data['calculations']['converted_receiver_amount'] = float(converted_amount)
+        
+        return Response(response_data, status=status.HTTP_200_OK)
+    
+    def _get_validation_message(self, is_valid, sender_amount, correct_amount):
+        if is_valid:
+            return "✅ Montant valide ! La transaction peut être effectuée."
+        
+        diff = abs(sender_amount - correct_amount)
+        if sender_amount < correct_amount:
+            return f"❌ Montant insuffisant. Pour que le receiver reçoive le montant souhaité, vous devez envoyer {correct_amount} (incluant {float(correct_amount - (correct_amount / (1 + 12/100))):.2f} de frais). Il manque {diff:.2f}."
+        else:
+            return f"⚠️ Montant trop élevé. Le receiver recevra plus que prévu. Montant correct: {correct_amount}"
+
+
+class SimulateTransactionView(APIView):
+    """
+    API de simulation - calcule automatiquement le montant à envoyer
+    """
+    permission_classes = [IsAuthenticated]
+    
+    def post(self, request):
+        receiver_amount = Decimal(str(request.data.get('receiver_amount', 0)))
+        from_currency = request.data.get('from_currency', 'XAF')
+        to_currency = request.data.get('to_currency', 'RWF')
+        
+        if receiver_amount <= 0:
+            return Response({'error': 'Montant invalide'}, status=status.HTTP_400_BAD_REQUEST)
+        
+        fee_config = FeeConfiguration.objects.first()
+        fee_percentage = fee_config.fee_percentage if fee_config else Decimal('12.00')
+        
+        # Calculer le montant à envoyer
+        sender_amount = receiver_amount / (1 - fee_percentage / 100)
+        sender_amount = sender_amount.quantize(Decimal('0.01'))
+        
+        fees = sender_amount * fee_percentage / 100
+        amount_after_fees = sender_amount - fees
+        
+        # Conversion
+        rate = get_exchange_rate(from_currency, to_currency)
+        converted_to_receiver = None
+        if rate and from_currency != to_currency:
+            converted_to_receiver = amount_after_fees * rate
+            converted_to_receiver = converted_to_receiver.quantize(Decimal('0.01'))
+        
+        return Response({
+            'receiver_wants': float(receiver_amount),
+            'must_send': float(sender_amount),
+            'fees': float(fees),
+            'amount_after_fees': float(amount_after_fees),
+            'exchange_rate': float(rate) if rate else None,
+            'receiver_will_get': float(converted_to_receiver) if converted_to_receiver else float(amount_after_fees),
+            'currency': to_currency if converted_to_receiver else from_currency,
+            'formula': f"{receiver_amount} × (1 + {fee_percentage}%) = {sender_amount}"
+        })
+-e 
+---
+
+FILE: ./transactions/views.py
+from rest_framework import generics, permissions
+from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.views import APIView
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from django.shortcuts import get_object_or_404
+from .models import Transaction
+from .serializers import TransactionSerializer
+from .utils import generate_receipt, send_transaction_notification
+
+# --- Create transaction ---
+class TransactionCreateView(generics.CreateAPIView):
+    queryset = Transaction.objects.all()
+    serializer_class = TransactionSerializer
+    parser_classes=[MultiPartParser, FormParser]   
+    permission_classes=[IsAuthenticated]
+# --- List transactions for sender/receiver ---
+class TransactionListView(generics.ListAPIView):
+    serializer_class = TransactionSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        return Transaction.objects.filter(sender=user) | Transaction.objects.filter(receiver=user)
+
+# --- Confirm transaction (receiver) ---
+class TransactionConfirmView(generics.UpdateAPIView):
+    queryset = Transaction.objects.all()
+    serializer_class = TransactionSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def patch(self, request, *args, **kwargs):
+        transaction = self.get_object()
+        user = request.user
+        if transaction.receiver != user:
+            return Response({"detail": "Unauthorized"}, status=403)
+        
+        transaction.status = 'CONFIRMED'
+        transaction.save()
+
+        # Notification en temps réel au sender
+        send_transaction_notification(transaction)
+
+        return Response({"detail": "Transaction confirmed"})
+
+# --- Download PDF receipt ---
+class TransactionReceiptView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        transaction = get_object_or_404(Transaction, pk=pk)
+        user = request.user
+        if transaction.sender != user and transaction.receiver != user:
+            return Response({"detail": "Unauthorized"}, status=403)
+        
+        # Génère et retourne le PDF
+        return generate_receipt(transaction)
+-e 
+---
+
+FILE: ./MoneyTransfer/asgi.py
+import os
+from channels.routing import ProtocolTypeRouter, URLRouter
+from django.core.asgi import get_asgi_application
+from channels.auth import AuthMiddlewareStack
+import transactions.routing
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'MoneyTransfer.settings')
+
+application = ProtocolTypeRouter({
+    "http": get_asgi_application(),
+    "websocket": AuthMiddlewareStack(
+        URLRouter(
+            transactions.routing.websocket_urlpatterns
+        )
+    ),
+})
+-e 
+---
+
+FILE: ./MoneyTransfer/celery.py
+import os
+from celery import Celery
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'MoneyTransfer.settings')
+
+app = Celery('MoneyTransfer')
+app.config_from_object('django.conf:settings', namespace='CELERY')
+app.autodiscover_tasks()
+
+@app.task(bind=True)
+def debug_task(self):
+    print(f'Request: {self.request!r}')
+-e 
+---
+
+FILE: ./MoneyTransfer/settings.py
+from pathlib import Path
+import sys
+import environ
+from datetime import timedelta
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+env = environ.Env(
+    DEBUG=(bool, False),
+)
+
+env_file = BASE_DIR / '.env'
+if env_file.exists():
+    environ.Env.read_env(env_file)
+
+SECRET_KEY = env('SECRET_KEY', default='django-insecure-key-for-dev-only-change-in-production')
+DEBUG = env('DEBUG', default=True)
+
+ALLOWED_HOSTS = ['*'] if DEBUG else ['moneytransfer-db23.onrender.com', 'moneytransfer.onrender.com']
+
+INSTALLED_APPS = [
+    'django.contrib.admin',
+    'django.contrib.auth',
+    'django.contrib.contenttypes',
+    'django.contrib.sessions',
+    'django.contrib.messages',
+    'django.contrib.staticfiles',
+    'rest_framework',
+    'rest_framework_simplejwt',
+    'corsheaders',
+    'channels',
+    'accounts',
+    'transactions',
+    'payments',
+]
+
+AUTH_USER_MODEL = 'accounts.User'
+ASGI_APPLICATION = "MoneyTransfer.asgi.application"
+
+# Celery Configuration
+CELERY_BROKER_URL = env('REDIS_URL', default='redis://localhost:6379')
+CELERY_RESULT_BACKEND = env('REDIS_URL', default='redis://localhost:6379')
+CELERY_ACCEPT_CONTENT = ['application/json']
+CELERY_TASK_SERIALIZER = 'json'
+CELERY_RESULT_SERIALIZER = 'json'
+CELERY_TIMEZONE = 'Europe/Paris'
+
+# Redis / Channels
+redis_url = env('REDIS_URL', default='redis://127.0.0.1:6379')
+CHANNEL_LAYERS = {
+    "default": {
+        "BACKEND": "channels_redis.core.RedisChannelLayer",
+        "CONFIG": {
+            "hosts": [redis_url],
+        },
+    },
+}
+# À ajouter après la configuration CHANNEL_LAYERS
+try:
+    import redis
+    r = redis.from_url(redis_url)
+    r.ping()
+except redis.ConnectionError:
+    print("⚠️ Redis non disponible, les WebSockets ne fonctionneront pas")
+    CHANNEL_LAYERS = {
+        "default": {
+            "BACKEND": "channels.layers.InMemoryChannelLayer",
+        }
+    }
+# MoMo Configuration (à mettre dans .env)
+MOMO_BASE_URL = env('MOMO_BASE_URL', default='https://sandbox.momodeveloper.mtn.com')
+MOMO_SUBSCRIPTION_KEY = env('MOMO_SUBSCRIPTION_KEY', default='')
+MOMO_API_USER = env('MOMO_API_USER', default='')
+MOMO_API_KEY = env('MOMO_API_KEY', default='')
+MOMO_TARGET_ENVIRONMENT = env('MOMO_TARGET_ENVIRONMENT', default='sandbox')
+
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": (
+        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "rest_framework.authentication.SessionAuthentication",
+    ),
+    "DEFAULT_PERMISSION_CLASSES": (
+        "rest_framework.permissions.IsAuthenticated",
+    ),
+}
+
+SIMPLE_JWT = {
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=60),
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=1),
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
+    "AUTH_HEADER_TYPES": ("Bearer",),
+}
+
+MIDDLEWARE = [
+    'corsheaders.middleware.CorsMiddleware',
+    'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
+    'django.contrib.sessions.middleware.SessionMiddleware',
+    'django.middleware.common.CommonMiddleware',
+    'django.middleware.csrf.CsrfViewMiddleware',
+    'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'django.contrib.messages.middleware.MessageMiddleware',
+    'django.middleware.clickjacking.XFrameOptionsMiddleware',
+]
+
+CORS_ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:8000",
+]
+
+CORS_ALLOW_CREDENTIALS = True
+
+CSRF_TRUSTED_ORIGINS = [
+    "http://localhost:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:8000",
+]
+
+ROOT_URLCONF = 'MoneyTransfer.urls'
+
+TEMPLATES = [
+    {
+        'BACKEND': 'django.template.backends.django.DjangoTemplates',
+        'DIRS': [BASE_DIR / 'templates'],
+        'APP_DIRS': True,
+        'OPTIONS': {
+            'context_processors': [
+                'django.template.context_processors.debug',
+                'django.template.context_processors.request',
+                'django.contrib.auth.context_processors.auth',
+                'django.template.context_processors.static',
+                'django.contrib.messages.context_processors.messages',
+            ],
+        },
+    },
+]
+
+WSGI_APPLICATION = 'MoneyTransfer.wsgi.application'
+
+# ✅ BASE DE DONNÉES SQLITE (pour développement)
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': BASE_DIR / 'db.sqlite3',
+    }
+}
+
+AUTH_PASSWORD_VALIDATORS = [
+    {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
+]
+
+LANGUAGE_CODE = 'fr-fr'
+TIME_ZONE = 'Europe/Paris'
+USE_I18N = True
+USE_TZ = True
+
+STATIC_URL = '/static/'
+STATICFILES_DIRS = []
+frontend_dist = BASE_DIR / 'money-transfer-frontend' / 'dist'
+if frontend_dist.exists():
+    STATICFILES_DIRS.append(frontend_dist)
+
+STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+
+MEDIA_URL = '/media/'
+MEDIA_ROOT = BASE_DIR / 'media'
+
+DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+if DEBUG:
+    print(f"✅ Mode DEBUG activé - SQLite")
+    print(f"📁 BASE_DIR: {BASE_DIR}")
+    print(f"🗄️  Base de données: SQLite ({BASE_DIR / 'db.sqlite3'})")
+-e 
+---
+
+FILE: ./MoneyTransfer/Procfile
+# Servir l'API HTTP
+web: gunicorn MoneyTransfer.wsgi:application --bind 0.0.0.0:$PORT
+
+# Servir WebSocket (Channels)
+worker: daphne -b 0.0.0.0 -p 8001 MoneyTransfer.asgi:application
+-e 
+---
+
+FILE: ./MoneyTransfer/urls.py
+from django.contrib import admin
+from django.urls import path, include
+from django.views.generic import TemplateView, RedirectView
+from django.conf import settings
+from django.conf.urls.static import static
+
+urlpatterns = [
+    path('admin/', admin.site.urls),
+    path('api/accounts/', include('accounts.urls')),
+    path('api/transactions/', include('transactions.urls')),
+    path('api/payments/', include('payments.urls')),
+    path('api/auth/', include('accounts.urls')),
+    path('api/', RedirectView.as_view(url='/api/accounts/', permanent=False)),
+    path('', TemplateView.as_view(template_name='index.html')),
+]
+
+if settings.DEBUG:
+    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+-e 
+---
+
+FILE: ./MoneyTransfer/wsgi.py
+"""
+WSGI config for MoneyTransfer project.
+
+It exposes the WSGI callable as a module-level variable named ``application``.
+
+For more information on this file, see
+https://docs.djangoproject.com/en/5.2/howto/deployment/wsgi/
+"""
+
+import os
+
+from django.core.wsgi import get_wsgi_application
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'MoneyTransfer.settings')
+
+application = get_wsgi_application()
+-e 
+---
+
+FILE: ./accounts/models.py
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+
+
+class Roles(models.TextChoices):
+    ADMIN = 'ADMIN', 'Admin'
+    AGENT = 'AGENT', 'Agent'          # personne qui valide / envoie Mobile Money
+    CLIENT = 'CLIENT', 'Client'        # utilisateur final
+
+
+class User(AbstractUser):
+    """
+    Custom User basé sur AbstractUser pour rester simple (pas besoin de manager custom).
+    On ajoute téléphone, pays, rôle et un flag de vérification KYC.
+    """
+    phone_number = models.CharField(max_length=20, unique=True, null=True, blank=True)
+    country = models.CharField(max_length=64, blank=True)
+    role = models.CharField(max_length=10, choices=Roles.choices, default=Roles.CLIENT)
+    is_kyc_verified = models.BooleanField(default=False)
+
+    # Conseillé pour éviter les collisions d'email null vs unique
+    email = models.EmailField(unique=True, null=True, blank=True)
+
+    def __str__(self):
+        return f"{self.username} ({self.role})"
+-e 
+---
+
+FILE: ./accounts/serializers.py
+from rest_framework import serializers
+from .models import User
+from django.contrib.auth.password_validation import validate_password
+
+class RegisterSerializer(serializers.ModelSerializer):
+    password = serializers.CharField(write_only=True, required=True, validators=[validate_password])
+
+    class Meta:
+        model = User
+        fields = ('username', 'email', 'password')  # correspond au front
+
+    def create(self, validated_data):
+        user = User(
+            username=validated_data['username'],
+            email=validated_data['email'],
+            role='CLIENT'  # valeur par défaut
+        )
+        user.set_password(validated_data['password'])
+        user.save()
+        return user
+
+
+class UserSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ('id', 'username', 'email', 'phone_number', 'country', 'role', 'is_kyc_verified')
+-e 
+---
+
+FILE: ./accounts/apps.py
+from django.apps import AppConfig
+
+
+class AccountsConfig(AppConfig):
+    default_auto_field = 'django.db.models.BigAutoField'
+    name = 'accounts'
+-e 
+---
+
+FILE: ./accounts/admin.py
+from django.contrib import admin
+from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
+from .models import User
+
+
+@admin.register(User)
+class UserAdmin(DjangoUserAdmin):
+    list_display = ('username', 'email', 'phone_number', 'role', 'is_active', 'is_staff', 'is_kyc_verified')
+    list_filter = ('role', 'is_staff', 'is_superuser', 'is_active', 'is_kyc_verified')
+    search_fields = ('username', 'email', 'phone_number')
+    ordering = ('id',)
+
+    fieldsets = (
+        (None, {'fields': ('username', 'password')}),
+        ('Personal info', {'fields': ('first_name', 'last_name', 'email', 'phone_number', 'country')}),
+        ('Roles & KYC', {'fields': ('role', 'is_kyc_verified')}),
+        ('Permissions', {'fields': ('is_active', 'is_staff', 'is_superuser', 'groups', 'user_permissions')}),
+        ('Important dates', {'fields': ('last_login', 'date_joined')}),
+    )
+
+    add_fieldsets = (
+        (None, {
+            'classes': ('wide',),
+            'fields': (
+                'username', 'email', 'phone_number', 'country',
+                'role', 'is_kyc_verified',
+                'password1', 'password2'
+            ),
+        }),
+    )
+-e 
+---
+
+FILE: ./accounts/permissions.py
+from rest_framework import permissions
+
+class IsAdmin(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role == 'ADMIN'
+
+class IsAgent(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role == 'AGENT'
+
+class IsClient(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role == 'CLIENT'
+-e 
+---
+
+FILE: ./accounts/tests.py
+from django.test import TestCase
+
+# Create your tests here.
+-e 
+---
+
+FILE: ./accounts/urls.py
+from django.urls import path
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+from .views import RegisterView, UserListView
+
+urlpatterns = [
+    path('login/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
+    path('token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
+    path('register/', RegisterView.as_view(), name='register'),
+    path('users/', UserListView.as_view(), name='user-list'),
+]
+-e 
+---
+
+FILE: ./accounts/views.py
+from rest_framework import generics, permissions
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+from .serializers import RegisterSerializer, UserSerializer
+from django.contrib.auth import get_user_model
+
+User = get_user_model()
+
+# Inscription
+class RegisterView(generics.CreateAPIView):
+    queryset = User.objects.all()
+    permission_classes = [permissions.AllowAny]
+    serializer_class = RegisterSerializer
+
+# Liste des users (admin)
+class UserListView(generics.ListAPIView):
+    queryset = User.objects.all()
+    serializer_class = UserSerializer
+    permission_classes = [permissions.IsAdminUser]
+-e 
+---
+
+FILE: ./launch_moneytransfer_logs.sh
+SESSION="moneytransfer"
+DJANGO_PATH="/Users/mba-koumba/Documents/MoneyTransfer"
+FRONTEND_PATH="$DJANGO_PATH/money-transfer-frontend"
+LOGS_PATH="$DJANGO_PATH/logs"
+
+mkdir -p $LOGS_PATH
+
+tmux has-session -t $SESSION 2>/dev/null
+
+if [ $? != 0 ]; then
+    tmux new-session -d -s $SESSION
+    tmux send-keys -t $SESSION "cd $DJANGO_PATH && source venv/bin/activate && gunicorn MoneyTransfer.wsgi:application --bind 127.0.0.1:8000 > $LOGS_PATH/gunicorn.log 2>&1" C-m
+    tmux split-window -h -t $SESSION
+    tmux send-keys -t $SESSION "cd $DJANGO_PATH && source venv/bin/activate && daphne -b 0.0.0.0 -p 8001 MoneyTransfer.asgi:application > $LOGS_PATH/daphne.log 2>&1" C-m
+    tmux split-window -v -t $SESSION:0.0
+    tmux send-keys -t $SESSION "cd $FRONTEND_PATH && npm install && npm run dev > $LOGS_PATH/react.log 2>&1" C-m
+    tmux select-layout -t $SESSION tiled
+fi
+
+tmux attach -t $SESSION
+-e 
+---
+
+FILE: ./manage.py
+#!/usr/bin/env python
+"""Django's command-line utility for administrative tasks."""
+import os
+import sys
+
+
+def main():
+    """Run administrative tasks."""
+    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'MoneyTransfer.settings')
+    try:
+        from django.core.management import execute_from_command_line
+    except ImportError as exc:
+        raise ImportError(
+            "Couldn't import Django. Are you sure it's installed and "
+            "available on your PYTHONPATH environment variable? Did you "
+            "forget to activate a virtual environment?"
+        ) from exc
+    execute_from_command_line(sys.argv)
+
+
+if __name__ == '__main__':
+    main()
+-e 
+---
+
+FILE: ./accounts.txt
+
+FILE: accounts/models.py
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+
+
+class Roles(models.TextChoices):
+    ADMIN = 'ADMIN', 'Admin'
+    AGENT = 'AGENT', 'Agent'          # personne qui valide / envoie Mobile Money
+    CLIENT = 'CLIENT', 'Client'        # utilisateur final
+
+
+class User(AbstractUser):
+    """
+    Custom User basé sur AbstractUser pour rester simple (pas besoin de manager custom).
+    On ajoute téléphone, pays, rôle et un flag de vérification KYC.
+    """
+    phone_number = models.CharField(max_length=20, unique=True, null=True, blank=True)
+    country = models.CharField(max_length=64, blank=True)
+    role = models.CharField(max_length=10, choices=Roles.choices, default=Roles.CLIENT)
+    is_kyc_verified = models.BooleanField(default=False)
+
+    # Conseillé pour éviter les collisions d'email null vs unique
+    email = models.EmailField(unique=True, null=True, blank=True)
+
+    def __str__(self):
+        return f"{self.username} ({self.role})"
+
+---
+
+FILE: accounts/serializers.py
+from rest_framework import serializers
+from .models import User
+from django.contrib.auth.password_validation import validate_password
+
+class RegisterSerializer(serializers.ModelSerializer):
+    password = serializers.CharField(write_only=True, required=True, validators=[validate_password])
+
+    class Meta:
+        model = User
+        fields = ('username', 'email', 'password')  # correspond au front
+
+    def create(self, validated_data):
+        user = User(
+            username=validated_data['username'],
+            email=validated_data['email'],
+            role='CLIENT'  # valeur par défaut
+        )
+        user.set_password(validated_data['password'])
+        user.save()
+        return user
+
+
+class UserSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ('id', 'username', 'email', 'phone_number', 'country', 'role', 'is_kyc_verified')
+
+---
+
+FILE: accounts/apps.py
+from django.apps import AppConfig
+
+
+class AccountsConfig(AppConfig):
+    default_auto_field = 'django.db.models.BigAutoField'
+    name = 'accounts'
+
+---
+
+FILE: accounts/admin.py
+from django.contrib import admin
+from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
+from .models import User
+
+
+@admin.register(User)
+class UserAdmin(DjangoUserAdmin):
+    list_display = ('username', 'email', 'phone_number', 'role', 'is_active', 'is_staff', 'is_kyc_verified')
+    list_filter = ('role', 'is_staff', 'is_superuser', 'is_active', 'is_kyc_verified')
+    search_fields = ('username', 'email', 'phone_number')
+    ordering = ('id',)
+
+    fieldsets = (
+        (None, {'fields': ('username', 'password')}),
+        ('Personal info', {'fields': ('first_name', 'last_name', 'email', 'phone_number', 'country')}),
+        ('Roles & KYC', {'fields': ('role', 'is_kyc_verified')}),
+        ('Permissions', {'fields': ('is_active', 'is_staff', 'is_superuser', 'groups', 'user_permissions')}),
+        ('Important dates', {'fields': ('last_login', 'date_joined')}),
+    )
+
+    add_fieldsets = (
+        (None, {
+            'classes': ('wide',),
+            'fields': (
+                'username', 'email', 'phone_number', 'country',
+                'role', 'is_kyc_verified',
+                'password1', 'password2'
+            ),
+        }),
+    )
+
+---
+
+FILE: accounts/permissions.py
+from rest_framework import permissions
+
+class IsAdmin(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role == 'ADMIN'
+
+class IsAgent(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role == 'AGENT'
+
+class IsClient(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return request.user.is_authenticated and request.user.role == 'CLIENT'
+
+---
+
+FILE: accounts/tests.py
+from django.test import TestCase
+
+# Create your tests here.
+
+---
+
+FILE: accounts/urls.py
+from django.urls import path
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+from .views import RegisterView, UserListView
+
+urlpatterns = [
+    path('login/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
+    path('token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
+    path('register/', RegisterView.as_view(), name='register'),
+    path('users/', UserListView.as_view(), name='user-list'),
+]
+
+---
+
+FILE: accounts/views.py
+from rest_framework import generics, permissions
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+from .serializers import RegisterSerializer, UserSerializer
+from django.contrib.auth import get_user_model
+
+User = get_user_model()
+
+# Inscription
+class RegisterView(generics.CreateAPIView):
+    queryset = User.objects.all()
+    permission_classes = [permissions.AllowAny]
+    serializer_class = RegisterSerializer
+
+# Liste des users (admin)
+class UserListView(generics.ListAPIView):
+    queryset = User.objects.all()
+    serializer_class = UserSerializer
+    permission_classes = [permissions.IsAdminUser]
+
+---
+-e 
+---
+
+FILE: ./start.sh
+#!/bin/bash
+# Appliquer migrations avant de démarrer
+echo "🚀 Lancement des migrations..."
+python manage.py migrate --noinput
+
+# Collecte des fichiers statiques
+echo "📦 Collecte des fichiers statiques..."
+python manage.py collectstatic --noinput
+
+# Lancer l’application avec Gunicorn
+echo "🔥 Démarrage de Gunicorn..."
+gunicorn MoneyTransfer.wsgi:application --bind 0.0.0.0:$PORT
+-e 
+---
+
+FILE: ./payments.txt
+
+FILE: payments/models.py
+
+---
+
+FILE: payments/apps.py
+
+---
+
+FILE: payments/admin.py
+
+---
+
+FILE: payments/tests.py
+
+---
+
+FILE: payments/urls.py
+from django.urls import path
+from . import views
+
+urlpatterns = [
+    path('callback/momo/', views.momo_callback, name='momo_callback'),
+    path('status/<uuid:reference_id>/', views.check_payment_status, name='check_status'),
+]
+
+---
+
+FILE: payments/services/momo_auth.py
+import requests
+import base64
+from django.conf import settings
+from django.core.cache import cache
+import logging
+
+logger = logging.getLogger(__name__)
+
+def get_access_token():
+    """Génère token OAuth2 selon documentation MTN MoMo"""
+    cache_key = 'momo_access_token'
+    token = cache.get(cache_key)
+    if token:
+        return token
+    
+    url = f"{settings.MOMO_BASE_URL}/token"
+    credentials = f"{settings.MOMO_API_USER}:{settings.MOMO_API_KEY}"
+    encoded = base64.b64encode(credentials.encode()).decode()
+    
+    headers = {
+        'Authorization': f'Basic {encoded}',
+        'Ocp-Apim-Subscription-Key': settings.MOMO_SUBSCRIPTION_KEY
+    }
+    
+    try:
+        response = requests.post(url, headers=headers, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        
+        token = data['access_token']
+        expires_in = data.get('expires_in', 3600)
+        
+        # Cache avec 1 minute de marge
+        cache.set(cache_key, token, timeout=expires_in - 60)
+        
+        logger.info("Token MoMo généré avec succès")
+        return token
+        
+    except requests.RequestException as e:
+        logger.error(f"Erreur génération token MoMo: {e}")
+        raise Exception(f"Impossible d'obtenir token MoMo: {e}")
+
+---
+
+FILE: payments/services/momo_transfer.py
+import uuid
+import requests
+import logging
+from django.conf import settings
+from .momo_auth import get_access_token
+
+logger = logging.getLogger(__name__)
+
+def send_transfer(transaction):
+    """POST /disbursement/v1_0/transfer selon documentation MTN"""
+    try:
+        token = get_access_token()
+        reference_id = str(uuid.uuid4())
+        
+        url = f"{settings.MOMO_BASE_URL}/disbursement/v1_0/transfer"
+        
+        headers = {
+            'Authorization': f'Bearer {token}',
+            'X-Reference-Id': reference_id,
+            'X-Target-Environment': settings.MOMO_TARGET_ENVIRONMENT,
+            'Ocp-Apim-Subscription-Key': settings.MOMO_SUBSCRIPTION_KEY,
+            'Content-Type': 'application/json'
+        }
+        
+        # Nettoyer le numéro de téléphone (enlever + ou espaces)
+        phone_number = transaction.receiver.phone_number
+        if phone_number.startswith('+'):
+            phone_number = phone_number[1:]
+        phone_number = ''.join(filter(str.isdigit, phone_number))
+        
+        body = {
+            "amount": str(transaction.amount_receiver),
+            "currency": transaction.currency_receiver,
+            "externalId": str(transaction.id),
+            "payee": {
+                "partyIdType": "MSISDN",
+                "partyId": phone_number
+            },
+            "payerMessage": f"Transfert MoneyTransfer #{transaction.id}",
+            "payeeNote": "Vous avez reçu un transfert d'argent",
+            "transferType": "CUSTOM_PAYMENT"
+        }
+        
+        logger.info(f"Envoi transfer MoMo: {body}")
+        
+        response = requests.post(url, headers=headers, json=body, timeout=30)
+        
+        if response.status_code == 202:
+            logger.info(f"Transfer MoMo accepté, reference_id: {reference_id}")
+            return {'status': 'PENDING', 'reference_id': reference_id}
+        else:
+            logger.error(f"Erreur MoMo: {response.status_code} - {response.text}")
+            return {'status': 'FAILED', 'error': response.text}
+            
+    except Exception as e:
+        logger.exception(f"Exception lors du transfer MoMo: {e}")
+        return {'status': 'FAILED', 'error': str(e)}
+
+---
+
+FILE: payments/services/momo_status.py
+import requests
+import logging
+from django.conf import settings
+from .momo_auth import get_access_token
+
+logger = logging.getLogger(__name__)
+
+def check_transfer_status(reference_id):
+    """GET /disbursement/v1_0/transfer/{referenceId}"""
+    try:
+        token = get_access_token()
+        
+        url = f"{settings.MOMO_BASE_URL}/disbursement/v1_0/transfer/{reference_id}"
+        
+        headers = {
+            'Authorization': f'Bearer {token}',
+            'X-Target-Environment': settings.MOMO_TARGET_ENVIRONMENT,
+            'Ocp-Apim-Subscription-Key': settings.MOMO_SUBSCRIPTION_KEY
+        }
+        
+        response = requests.get(url, headers=headers, timeout=30)
+        
+        if response.status_code == 200:
+            data = response.json()
+            status = data.get('status')
+            logger.info(f"Statut transfer {reference_id}: {status}")
+            return status
+        elif response.status_code == 404:
+            logger.warning(f"Transfer {reference_id} non trouvé")
+            return 'PENDING'
+        else:
+            logger.error(f"Erreur statut: {response.status_code}")
+            return 'PENDING'
+            
+    except Exception as e:
+        logger.exception(f"Exception vérification statut: {e}")
+        return 'PENDING'
+
+---
+
+FILE: payments/views.py
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework import status
+import logging
+from transactions.models import Transaction
+from payments.services.momo_status import check_transfer_status
+
+logger = logging.getLogger(__name__)
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def momo_callback(request):
+    """Webhook callback de MTN MoMo"""
+    logger.info(f"Callback MoMo reçu: {request.data}")
+    
+    # Traiter le callback selon documentation MTN
+    # TODO: Implémenter la logique de callback
+    
+    return Response({"status": "received"}, status=status.HTTP_200_OK)
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def check_payment_status(request, reference_id):
+    """Vérifier statut paiement MoMo"""
+    status_result = check_transfer_status(reference_id)
+    
+    # Trouver la transaction associée
+    transaction = Transaction.objects.filter(momo_reference_id=reference_id).first()
+    
+    return Response({
+        'reference_id': str(reference_id),
+        'status': status_result,
+        'transaction_id': transaction.id if transaction else None
+    })
+
+---
+-e 
+---
+
+FILE: ./root.txt
+
+FILE: ./launch_moneytransfer.sh
+SESSION="moneytransfer"
+DJANGO_PATH="/Users/mba-koumba/Documents/MoneyTransfer"
+FRONTEND_PATH="$DJANGO_PATH/money-transfer-frontend"
+
+tmux has-session -t $SESSION 2>/dev/null
+
+if [ $? != 0 ]; then
+    tmux new-session -d -s $SESSION
+    tmux send-keys -t $SESSION "cd $DJANGO_PATH && source venv/bin/activate && gunicorn MoneyTransfer.wsgi:application --bind 127.0.0.1:8000" C-m
+    tmux split-window -h -t $SESSION
+    tmux send-keys -t $SESSION "cd $DJANGO_PATH && source venv/bin/activate && daphne -b 0.0.0.0 -p 8001 MoneyTransfer.asgi:application" C-m
+    tmux split-window -v -t $SESSION:0.0
+    tmux send-keys -t $SESSION "cd $FRONTEND_PATH && npm install && npm run dev" C-m
+    tmux select-layout -t $SESSION tiled
+fi
+
+tmux attach -t $SESSION
+
+---
+
+FILE: ./launch_moneytransfer_logs.sh
+SESSION="moneytransfer"
+DJANGO_PATH="/Users/mba-koumba/Documents/MoneyTransfer"
+FRONTEND_PATH="$DJANGO_PATH/money-transfer-frontend"
+LOGS_PATH="$DJANGO_PATH/logs"
+
+mkdir -p $LOGS_PATH
+
+tmux has-session -t $SESSION 2>/dev/null
+
+if [ $? != 0 ]; then
+    tmux new-session -d -s $SESSION
+    tmux send-keys -t $SESSION "cd $DJANGO_PATH && source venv/bin/activate && gunicorn MoneyTransfer.wsgi:application --bind 127.0.0.1:8000 > $LOGS_PATH/gunicorn.log 2>&1" C-m
+    tmux split-window -h -t $SESSION
+    tmux send-keys -t $SESSION "cd $DJANGO_PATH && source venv/bin/activate && daphne -b 0.0.0.0 -p 8001 MoneyTransfer.asgi:application > $LOGS_PATH/daphne.log 2>&1" C-m
+    tmux split-window -v -t $SESSION:0.0
+    tmux send-keys -t $SESSION "cd $FRONTEND_PATH && npm install && npm run dev > $LOGS_PATH/react.log 2>&1" C-m
+    tmux select-layout -t $SESSION tiled
+fi
+
+tmux attach -t $SESSION
+
+---
+
+FILE: ./manage.py
+#!/usr/bin/env python
+"""Django's command-line utility for administrative tasks."""
+import os
+import sys
+
+
+def main():
+    """Run administrative tasks."""
+    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'MoneyTransfer.settings')
+    try:
+        from django.core.management import execute_from_command_line
+    except ImportError as exc:
+        raise ImportError(
+            "Couldn't import Django. Are you sure it's installed and "
+            "available on your PYTHONPATH environment variable? Did you "
+            "forget to activate a virtual environment?"
+        ) from exc
+    execute_from_command_line(sys.argv)
+
+
+if __name__ == '__main__':
+    main()
+
+---
+
+FILE: ./start.sh
+#!/bin/bash
+# Appliquer migrations avant de démarrer
+echo "🚀 Lancement des migrations..."
+python manage.py migrate --noinput
+
+# Collecte des fichiers statiques
+echo "📦 Collecte des fichiers statiques..."
+python manage.py collectstatic --noinput
+
+# Lancer l’application avec Gunicorn
+echo "🔥 Démarrage de Gunicorn..."
+gunicorn MoneyTransfer.wsgi:application --bind 0.0.0.0:$PORT
+
+---
+-e 
+---
+
